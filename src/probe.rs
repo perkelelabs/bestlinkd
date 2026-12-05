@@ -3,9 +3,10 @@ use std::io::{self, Read, Write};
 use std::mem;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::state::{HttpStatus, ProbeResult};
+use crate::state::{DnsStatus, HttpStatus, ProbeResult};
 
 const ICMP_ECHO_REQUEST: u8 = 8;
 const ICMP_ECHO_REPLY: u8 = 0;
@@ -15,6 +16,16 @@ const ICMP_TARGETS: [Ipv4Addr; 2] = [
     Ipv4Addr::new(1, 1, 1, 1),
     Ipv4Addr::new(9, 9, 9, 9),
 ];
+
+/// Anycast UDP DNS resolvers probed with fresh ephemeral source ports per query.
+const DNS_TARGETS: [Ipv4Addr; 2] = [
+    Ipv4Addr::new(1, 1, 1, 1),
+    Ipv4Addr::new(9, 9, 9, 9),
+];
+const DNS_PORT: u16 = 53;
+const DNS_QNAME: &str = "cp.cloudflare.com";
+
+static DNS_TXID_SEQ: AtomicU16 = AtomicU16::new(0x4201);
 
 /// Permanent anycast IP for Cloudflare's HTTP 204 endpoint (`cp.cloudflare.com`).
 const HTTP_204_IP: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
@@ -35,6 +46,12 @@ pub struct ProbeConfig {
     pub http_timeout: Duration,
     /// Whether to perform the HTTP 204 check in this probe call.
     pub check_http: bool,
+    /// Number of fresh-source-port UDP DNS queries per probe round.
+    pub dns_count: usize,
+    /// Timeout for each individual UDP DNS query.
+    pub dns_timeout: Duration,
+    /// Whether to perform the fresh-port UDP DNS check in this probe call.
+    pub check_dns: bool,
 }
 
 impl Default for ProbeConfig {
@@ -45,13 +62,16 @@ impl Default for ProbeConfig {
             icmp_spacing: Duration::from_millis(100),
             http_timeout: Duration::from_millis(1200),
             check_http: true,
+            dns_count: 2,
+            dns_timeout: Duration::from_millis(600),
+            check_dns: true,
         }
     }
 }
 
 /// Probe a specific Linux network interface (e.g. "wlp0s20f3" or "wwan0") using
-/// unprivileged ICMP echo sockets (`SOCK_DGRAM`, `IPPROTO_ICMP`) and a raw TCP
-/// HTTP 204 check, both bound directly via `SO_BINDTODEVICE`.
+/// unprivileged ICMP echo sockets (`SOCK_DGRAM`, `IPPROTO_ICMP`), a raw TCP
+/// HTTP 204 check, and fresh-source-port UDP DNS queries, all bound via `SO_BINDTODEVICE`.
 pub fn probe_interface(ifname: &str, cfg: &ProbeConfig, read_rssi: bool) -> io::Result<ProbeResult> {
     let (loss_pct, rtts) = run_icmp_burst(ifname, cfg)?;
     let (median_rtt_ms, jitter_ms) = compute_rtt_stats(&rtts);
@@ -65,6 +85,12 @@ pub fn probe_interface(ifname: &str, cfg: &ProbeConfig, read_rssi: bool) -> io::
         check_http_204(ifname, cfg.http_timeout)
     };
 
+    let dns = if !cfg.check_dns || cfg.dns_count == 0 {
+        DnsStatus::Skipped
+    } else {
+        check_udp_dns(ifname, cfg.dns_count, cfg.dns_timeout)
+    };
+
     let rssi_dbm = if read_rssi {
         read_wifi_rssi_dbm(ifname)
     } else {
@@ -76,6 +102,7 @@ pub fn probe_interface(ifname: &str, cfg: &ProbeConfig, read_rssi: bool) -> io::
         median_rtt_ms,
         jitter_ms,
         http,
+        dns,
         rssi_dbm,
     })
 }
@@ -365,6 +392,145 @@ pub fn parse_http_204_response(response: &str) -> HttpStatus {
     }
 }
 
+/// Probes fresh-source-port UDP DNS reachability bound to `ifname` via `SO_BINDTODEVICE`.
+/// Opens a brand-new UDP socket per query so CGNAT port-block exhaustion cannot be masked
+/// by an already-established NAT mapping.
+pub fn check_udp_dns(ifname: &str, count: usize, timeout: Duration) -> DnsStatus {
+    if count == 0 {
+        return DnsStatus::Skipped;
+    }
+    let mut received = 0usize;
+    for i in 0..count {
+        let target = DNS_TARGETS[i % DNS_TARGETS.len()];
+        let txid = DNS_TXID_SEQ.fetch_add(1, Ordering::Relaxed)
+            ^ (unsafe { libc::getpid() } as u16).rotate_left(3);
+        if probe_single_udp_dns(ifname, target, txid, timeout) {
+            received += 1;
+        }
+    }
+    classify_dns_status(received, count)
+}
+
+fn probe_single_udp_dns(ifname: &str, target: Ipv4Addr, txid: u16, timeout: Duration) -> bool {
+    let raw_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK, 0) };
+    if raw_fd < 0 {
+        return false;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    if bind_socket_to_device(fd.as_raw_fd(), ifname).is_err() {
+        return false;
+    }
+
+    let sa = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: DNS_PORT.to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes(target.octets()),
+        },
+        sin_zero: [0; 8],
+    };
+    let rc = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            &sa as *const libc::sockaddr_in as *const libc::sockaddr,
+            mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return false;
+    }
+
+    let query = build_dns_query(txid, DNS_QNAME);
+    let sent = unsafe {
+        libc::send(
+            fd.as_raw_fd(),
+            query.as_ptr() as *const libc::c_void,
+            query.len(),
+            0,
+        )
+    };
+    if sent != query.len() as isize {
+        return false;
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut rx_buf = [0u8; 512];
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let rem_ms = (deadline - now).as_millis().min(i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let pr = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+        if pr <= 0 {
+            if pr < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        let n = unsafe {
+            libc::recv(
+                fd.as_raw_fd(),
+                rx_buf.as_mut_ptr() as *mut libc::c_void,
+                rx_buf.len(),
+                0,
+            )
+        };
+        if n > 0 && parse_dns_response(&rx_buf[..n as usize], txid) {
+            return true;
+        }
+    }
+}
+
+/// Pure encoder for a minimal RFC 1035 standard A-record DNS query (`RD=1`).
+pub fn build_dns_query(txid: u16, qname: &str) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(12 + qname.len() + 6);
+    pkt.extend_from_slice(&txid.to_be_bytes());
+    pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // standard query, recursion desired
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
+    for label in qname.split('.').filter(|l| !l.is_empty()) {
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0); // root terminator
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    pkt
+}
+
+/// Pure validator for a DNS response header matching `expected_txid` (`QR=1`, `RCODE=0`).
+pub fn parse_dns_response(packet: &[u8], expected_txid: u16) -> bool {
+    if packet.len() < 12 {
+        return false;
+    }
+    let txid = u16::from_be_bytes([packet[0], packet[1]]);
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    let qr = (flags >> 15) & 1;
+    let rcode = flags & 0x000F;
+    txid == expected_txid && qr == 1 && rcode == 0
+}
+
+/// Pure classifier mapping received/sent UDP DNS probes into `DnsStatus`.
+pub fn classify_dns_status(received: usize, sent: usize) -> DnsStatus {
+    if sent == 0 {
+        DnsStatus::Skipped
+    } else if received >= sent {
+        DnsStatus::Ok
+    } else if received == 0 {
+        DnsStatus::Failed
+    } else {
+        DnsStatus::Degraded
+    }
+}
+
 /// Best-effort Wi-Fi RSSI in dBm. Tries `/proc/net/wireless` first, then `iw dev <if> link`.
 pub fn read_wifi_rssi_dbm(ifname: &str) -> Option<i32> {
     if let Ok(content) = std::fs::read_to_string("/proc/net/wireless") {
@@ -468,5 +634,38 @@ mod tests {
         let sample = "Inter-| sta-|   Quality        |   Discarded packets\n face | tus | link level noise |  nwid  crypt\nwlp0s20f3: 0000   58.  -52.  -256        0      0\n";
         assert_eq!(parse_proc_net_wireless(sample, "wlp0s20f3"), Some(-52));
         assert_eq!(parse_proc_net_wireless(sample, "wlan0"), None);
+    }
+
+    #[test]
+    fn builds_and_parses_dns_a_query_and_reply() {
+        let q = build_dns_query(0x1234, "cp.cloudflare.com");
+        assert_eq!(&q[0..2], &[0x12, 0x34]);
+        assert_eq!(&q[2..4], &[0x01, 0x00]);
+        assert_eq!(&q[4..6], &[0x00, 0x01]);
+        // Label "cp" (len 2) + "cloudflare" (len 10) + "com" (len 3) + 0 + A + IN
+        assert_eq!(q[12], 2);
+        assert_eq!(&q[13..15], b"cp");
+        assert_eq!(q[15], 10);
+        assert_eq!(&q[16..26], b"cloudflare");
+        assert_eq!(&q[q.len() - 5..], &[0x00, 0x00, 0x01, 0x00, 0x01]);
+
+        let valid_reply = [0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+        assert!(parse_dns_response(&valid_reply, 0x1234));
+        assert!(!parse_dns_response(&valid_reply, 0x5678));
+
+        let servfail_reply = [0x12, 0x34, 0x81, 0x82, 0, 1, 0, 0, 0, 0, 0, 0];
+        assert!(!parse_dns_response(&servfail_reply, 0x1234));
+
+        let query_not_reply = [0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        assert!(!parse_dns_response(&query_not_reply, 0x1234));
+        assert!(!parse_dns_response(&[0x12, 0x34], 0x1234));
+    }
+
+    #[test]
+    fn classifies_dns_status_cleanly() {
+        assert_eq!(classify_dns_status(0, 0), DnsStatus::Skipped);
+        assert_eq!(classify_dns_status(2, 2), DnsStatus::Ok);
+        assert_eq!(classify_dns_status(1, 2), DnsStatus::Degraded);
+        assert_eq!(classify_dns_status(0, 2), DnsStatus::Failed);
     }
 }

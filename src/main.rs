@@ -112,11 +112,13 @@ fn cmd_probe() -> Result<(), String> {
     match (&uplinks.wifi, wifi_res) {
         (Some(dev), Some(Ok(p))) => {
             println!(
-                "Wi-Fi  {} ({}) metric={:?} -> {} [score={:.1}]",
+                "Wi-Fi  {} ({}) metric={:?} -> {} [http={}, dns={}, score={:.1}]",
                 dev.ip_iface,
                 dev.connection,
                 dev.route_metric,
                 summarize_probe(&p),
+                p.http.as_str(),
+                p.dns.as_str(),
                 p.penalty_score()
             );
         }
@@ -131,13 +133,15 @@ fn cmd_probe() -> Result<(), String> {
             let modem = nm::query_modem_info();
             let tech = modem.access_tech.as_deref().unwrap_or("unknown");
             println!(
-                "WWAN   {} ({}) tech={} metric={:?} roaming={} -> {} [score={:.1}]",
+                "WWAN   {} ({}) tech={} metric={:?} roaming={} -> {} [http={}, dns={}, score={:.1}]",
                 dev.ip_iface,
                 dev.connection,
                 tech,
                 dev.route_metric,
                 modem.roaming,
                 summarize_probe(&p),
+                p.http.as_str(),
+                p.dns.as_str(),
                 p.penalty_score()
             );
         }
@@ -737,9 +741,10 @@ fn format_probe_json(p: Option<&ProbeResult>) -> String {
         .map(|v| v.to_string())
         .unwrap_or_else(|| "null".to_string());
     format!(
-        "{{\"loss_pct\":{:.1},\"median_rtt_ms\":{rtt},\"jitter_ms\":{jitter},\"http\":\"{}\",\"rssi_dbm\":{rssi}}}",
+        "{{\"loss_pct\":{:.1},\"median_rtt_ms\":{rtt},\"jitter_ms\":{jitter},\"http\":\"{}\",\"dns\":\"{}\",\"rssi_dbm\":{rssi}}}",
         p.loss_pct,
-        p.http.as_str()
+        p.http.as_str(),
+        p.dns.as_str()
     )
 }
 

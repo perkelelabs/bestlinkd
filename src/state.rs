@@ -117,6 +117,31 @@ impl HttpStatus {
     }
 }
 
+/// Result of a fresh-source-port UDP DNS reachability check.
+/// Detects CGNAT UDP port-block exhaustion and broken UDP/DNS even when ICMP and TCP pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsStatus {
+    /// All fresh-port UDP DNS probes received valid DNS replies.
+    Ok,
+    /// Partial UDP DNS loss (e.g. 1 of 2 failed: CGNAT saturation or intermittent UDP drops).
+    Degraded,
+    /// All fresh-port UDP DNS probes failed or timed out (CGNAT wall or blocked UDP/53).
+    Failed,
+    /// Check was skipped in this probe round.
+    Skipped,
+}
+
+impl DnsStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DnsStatus::Ok => "ok",
+            DnsStatus::Degraded => "degraded",
+            DnsStatus::Failed => "failed",
+            DnsStatus::Skipped => "skipped",
+        }
+    }
+}
+
 /// Measurement snapshot for one interface from a single probe round.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProbeResult {
@@ -128,6 +153,8 @@ pub struct ProbeResult {
     pub jitter_ms: Option<f64>,
     /// Layer-7 HTTP 204 status.
     pub http: HttpStatus,
+    /// Fresh-ephemeral-port UDP DNS status.
+    pub dns: DnsStatus,
     /// Optional Wi-Fi RSSI in dBm (e.g. -55).
     pub rssi_dbm: Option<i32>,
 }
@@ -143,6 +170,9 @@ impl ProbeResult {
     /// Returns true if the link is clearly degraded relative to failure thresholds.
     pub fn is_degraded(&self, cfg: &Config) -> bool {
         if self.is_hard_down() {
+            return true;
+        }
+        if matches!(self.dns, DnsStatus::Degraded | DnsStatus::Failed) {
             return true;
         }
         if self.loss_pct >= cfg.fail_loss_pct {
@@ -166,6 +196,9 @@ impl ProbeResult {
         if self.is_hard_down() {
             return true;
         }
+        if self.dns == DnsStatus::Failed {
+            return true;
+        }
         if self.loss_pct >= cfg.wwan_heal_loss_pct {
             return true;
         }
@@ -180,6 +213,9 @@ impl ProbeResult {
     /// Returns true if the link meets the stricter recovery thresholds.
     pub fn is_clean_for_recovery(&self, cfg: &Config) -> bool {
         if self.is_hard_down() {
+            return false;
+        }
+        if matches!(self.dns, DnsStatus::Degraded | DnsStatus::Failed) {
             return false;
         }
         if self.loss_pct > cfg.recover_loss_pct {
@@ -216,10 +252,15 @@ impl ProbeResult {
             HttpStatus::Failed => 50_000.0,
             _ => 0.0,
         };
+        let dns_penalty = match self.dns {
+            DnsStatus::Failed => 30_000.0,
+            DnsStatus::Degraded => 500.0,
+            DnsStatus::Ok | DnsStatus::Skipped => 0.0,
+        };
         let rtt = self.median_rtt_ms.unwrap_or(5_000.0);
         let jitter = self.jitter_ms.unwrap_or(0.0);
         // Each 1% packet loss hurts roughly as much as +25 ms RTT.
-        http_penalty + rtt + (self.loss_pct * 25.0) + (jitter * 0.5)
+        http_penalty + dns_penalty + rtt + (self.loss_pct * 25.0) + (jitter * 0.5)
     }
 }
 
@@ -1026,6 +1067,9 @@ pub fn summarize_probe(p: &ProbeResult) -> String {
     if p.http != HttpStatus::Ok && p.http != HttpStatus::Skipped {
         s.push_str(&format!(", http={}", p.http.as_str()));
     }
+    if p.dns != DnsStatus::Ok && p.dns != DnsStatus::Skipped {
+        s.push_str(&format!(", dns={}", p.dns.as_str()));
+    }
     if let Some(rssi) = p.rssi_dbm {
         s.push_str(&format!(", {rssi}dBm"));
     }
@@ -1056,6 +1100,7 @@ mod tests {
             median_rtt_ms: Some(rtt),
             jitter_ms: Some(2.0),
             http: HttpStatus::Ok,
+            dns: DnsStatus::Ok,
             rssi_dbm: Some(-55),
         }
     }
@@ -1066,6 +1111,7 @@ mod tests {
             median_rtt_ms: Some(rtt),
             jitter_ms: Some(3.0),
             http: HttpStatus::Ok,
+            dns: DnsStatus::Ok,
             rssi_dbm: None,
         }
     }
@@ -1076,6 +1122,7 @@ mod tests {
             median_rtt_ms: rtt,
             jitter_ms: rtt.map(|_| 40.0),
             http,
+            dns: DnsStatus::Ok,
             rssi_dbm: Some(-70),
         }
     }
@@ -1086,6 +1133,7 @@ mod tests {
             median_rtt_ms: Some(35.0),
             jitter_ms: Some(10.0),
             http: HttpStatus::Ok,
+            dns: DnsStatus::Ok,
             rssi_dbm: None,
         }
     }
@@ -1152,6 +1200,7 @@ mod tests {
             median_rtt_ms: Some(800.0),
             jitter_ms: Some(100.0),
             http: HttpStatus::Ok,
+            dns: DnsStatus::Ok,
             rssi_dbm: None,
         };
         let laggy_wifi = bad_wifi(Some(180.0), 10.0, HttpStatus::Ok);
@@ -1172,6 +1221,7 @@ mod tests {
             median_rtt_ms: None,
             jitter_ms: None,
             http: HttpStatus::Failed,
+            dns: DnsStatus::Failed,
             rssi_dbm: None,
         };
         let d = sm.step(TickInput {
@@ -1286,6 +1336,7 @@ mod tests {
             median_rtt_ms: None,
             jitter_ms: None,
             http: HttpStatus::Failed,
+            dns: DnsStatus::Failed,
             rssi_dbm: None,
         };
         let d = sm.step(TickInput {
@@ -1486,5 +1537,113 @@ mod tests {
         assert!(StateMachine::steering_already_satisfied(Link::Wwan, Some(900), 700));
         assert!(StateMachine::steering_already_satisfied(Link::Wwan, Some(20900), 700));
         assert!(!StateMachine::steering_already_satisfied(Link::Wwan, Some(600), 700));
+    }
+
+    #[test]
+    fn udp_dns_failure_triggers_wifi_failover_even_when_icmp_and_http_pass() {
+        // Real-world CGNAT port-block exhaustion: 0% ICMP loss, 15ms RTT, HTTP 204 OK,
+        // yet fresh-port UDP DNS fails.
+        let mut sm = StateMachine::new(Config::default());
+        sm.step(TickInput {
+            now_ms: 1_000,
+            avail: both_up(),
+            wifi: Some(good_wifi(15.0)),
+            wwan: None,
+        });
+        assert_eq!(sm.active, Some(Link::Wifi));
+
+        let cgnat_choked_wifi = ProbeResult {
+            loss_pct: 0.0,
+            median_rtt_ms: Some(15.0),
+            jitter_ms: Some(1.5),
+            http: HttpStatus::Ok,
+            dns: DnsStatus::Failed,
+            rssi_dbm: Some(-52),
+        };
+
+        let d1 = sm.step(TickInput {
+            now_ms: 4_000,
+            avail: both_up(),
+            wifi: Some(cgnat_choked_wifi.clone()),
+            wwan: Some(good_wwan(18.0)),
+        });
+        assert_eq!(d1.target_link, Some(Link::Wifi));
+        assert!(!d1.switched);
+
+        let d2 = sm.step(TickInput {
+            now_ms: 6_000,
+            avail: both_up(),
+            wifi: Some(cgnat_choked_wifi),
+            wwan: Some(good_wwan(18.0)),
+        });
+        assert_eq!(d2.target_link, Some(Link::Wwan));
+        assert!(d2.switched);
+        assert!(d2.reason.contains("dns=failed"), "reason={}", d2.reason);
+    }
+
+    #[test]
+    fn udp_dns_degraded_prevents_recovery_back_to_wifi() {
+        let mut sm = StateMachine::new(Config::default());
+        sm.step(TickInput {
+            now_ms: 1_000,
+            avail: both_up(),
+            wifi: Some(bad_wifi(None, 100.0, HttpStatus::Failed)),
+            wwan: Some(good_wwan(16.0)),
+        });
+        assert_eq!(sm.active, Some(Link::Wwan));
+
+        let dns_degraded_wifi = ProbeResult {
+            loss_pct: 0.0,
+            median_rtt_ms: Some(14.0),
+            jitter_ms: Some(1.0),
+            http: HttpStatus::Ok,
+            dns: DnsStatus::Degraded,
+            rssi_dbm: Some(-50),
+        };
+        for step in 0..6 {
+            let d = sm.step(TickInput {
+                now_ms: 40_000 + step * 3_000,
+                avail: both_up(),
+                wifi: Some(dns_degraded_wifi.clone()),
+                wwan: Some(good_wwan(16.0)),
+            });
+            assert_eq!(d.target_link, Some(Link::Wwan));
+            assert!(!d.switched);
+        }
+    }
+
+    #[test]
+    fn wwan_udp_dns_failure_triggers_cellular_self_heal() {
+        let mut sm = StateMachine::new(Config::default());
+        sm.step(TickInput {
+            now_ms: 1_000,
+            avail: wwan_only(),
+            wifi: None,
+            wwan: Some(good_wwan(16.0)),
+        });
+
+        let cgnat_walled_wwan = ProbeResult {
+            loss_pct: 0.0,
+            median_rtt_ms: Some(16.0),
+            jitter_ms: Some(2.0),
+            http: HttpStatus::Ok,
+            dns: DnsStatus::Failed,
+            rssi_dbm: None,
+        };
+
+        let mut healed = false;
+        for step in 0..4 {
+            let d = sm.step(TickInput {
+                now_ms: 10_000 + step * 4_000,
+                avail: wwan_only(),
+                wifi: None,
+                wwan: Some(cgnat_walled_wwan.clone()),
+            });
+            if d.wwan_action != WwanAction::None {
+                healed = true;
+                break;
+            }
+        }
+        assert!(healed, "persistent WWAN UDP DNS failure should trigger self-healing");
     }
 }

@@ -6,7 +6,7 @@ Quality-aware Wi-Fi / 5G (WWAN) uplink steering daemon and GNOME Shell top bar i
 
 When both Wi-Fi and 5G/LTE WWAN are connected at the same time on a Linux laptop, NetworkManager keeps routing traffic over Wi-Fi as long as the Wi-Fi link returns HTTP 200 every few minutes. High latency (e.g. a 7000 ms hotspot or congested hotel Wi-Fi), heavy packet loss, jitter, or broken Wi-Fi DNS will leave you stuck on bad Wi-Fi even when a 14 ms 5G SA link is sitting right beside it.
 
-`bestlinkd` measures uplink quality directly per interface using unprivileged ICMP echo bursts (`SOCK_DGRAM` + `IPPROTO_ICMP` + `SO_BINDTODEVICE`) and Layer-7 HTTP 204 checks (`1.1.1.1:80` / `cp.cloudflare.com`, zero DNS dependency), then steers IPv4, IPv6, and `systemd-resolved` DNS atomically in memory via NetworkManager.
+`bestlinkd` measures uplink quality directly per interface using unprivileged ICMP echo bursts (`SOCK_DGRAM` + `IPPROTO_ICMP` + `SO_BINDTODEVICE`), Layer-7 HTTP 204 checks (`1.1.1.1:80` / `cp.cloudflare.com`, zero DNS dependency), and fresh-source-port UDP DNS probes (`1.1.1.1:53` & `9.9.9.9:53` to catch CGNAT UDP port-block exhaustion and broken UDP/DNS even when ICMP and TCP pass), then steers IPv4, IPv6, and `systemd-resolved` DNS atomically in memory via NetworkManager.
 
 ## Features
 
