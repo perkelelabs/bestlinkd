@@ -311,9 +311,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         };
 
         // Refresh cellular roaming, access tech, current modes, and RSRP/SINR periodically.
+        // Poll faster while actively confirming a cellular heal so each round gets fresh RF metrics.
         let modem_poll_interval = {
             let guard = shared.0.lock().unwrap();
-            if guard.sm.active == Some(Link::Wwan) {
+            if guard.sm.wwan_heal_streak > 0 {
+                Duration::from_secs(2)
+            } else if guard.sm.active == Some(Link::Wwan) {
                 Duration::from_secs(15)
             } else {
                 Duration::from_secs(30)
@@ -505,7 +508,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
         let sleep_dur = {
             let guard = shared.0.lock().unwrap();
-            if guard.sm.active == Some(Link::Wifi) && guard.sm.wifi_bad_streak > 0 {
+            if decision.switched && decision.target_link == Some(Link::Wwan) {
+                // Just switched onto WWAN: probe and inspect fresh RF signal right away.
+                Duration::from_secs(1)
+            } else if (guard.sm.active == Some(Link::Wifi) && guard.sm.wifi_bad_streak > 0)
+                || guard.sm.wwan_heal_streak > 0
+            {
                 Duration::from_secs(2).min(probe_interval)
             } else if decision.next_probe == ProbePlan::WwanOnly && guard.sm.wwan_heal_streak == 0 {
                 // Gentle 8s heartbeat when stably on cellular-only; speeds up immediately if a bad round occurs.

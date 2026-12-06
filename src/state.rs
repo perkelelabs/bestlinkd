@@ -1011,7 +1011,7 @@ impl StateMachine {
         }
 
         self.wwan_heal_streak = self.wwan_heal_streak.saturating_add(1);
-        let required = if wwan.is_hard_down() {
+        let required = if wwan.is_hard_down() || (noisy_n1_escape && !wwan.warrants_wwan_heal(&self.cfg)) {
             2.min(self.cfg.wwan_heal_consecutive.max(1))
         } else {
             self.cfg.wwan_heal_consecutive.max(1)
@@ -1793,11 +1793,13 @@ mod tests {
             sinr_db: Some(1.5),
         });
 
-        // 3 rounds on `5g-auto` with 1.5 dB SINR -> automatically escapes to `5g-no-n1`
-        // even though idle ICMP RTT is only 19 ms.
-        sm.step(TickInput { now_ms: 1_000, avail: wwan_only(), wifi: None, wwan: Some(good_wwan(19.0)) });
-        sm.step(TickInput { now_ms: 9_000, avail: wwan_only(), wifi: None, wwan: Some(good_wwan(19.0)) });
-        let d = sm.step(TickInput { now_ms: 17_000, avail: wwan_only(), wifi: None, wwan: Some(good_wwan(19.0)) });
+        // 2 consecutive rounds on `5g-auto` with 1.5 dB SINR -> automatically escapes to `5g-no-n1`
+        // even though idle ICMP RTT is only 19 ms (~4-5s reaction time).
+        assert_eq!(
+            sm.step(TickInput { now_ms: 1_000, avail: wwan_only(), wifi: None, wwan: Some(good_wwan(19.0)) }).wwan_action,
+            WwanAction::None
+        );
+        let d = sm.step(TickInput { now_ms: 4_000, avail: wwan_only(), wifi: None, wwan: Some(good_wwan(19.0)) });
         assert_eq!(d.wwan_action, WwanAction::SetTier(CellularTier::NoN15g));
         assert_eq!(sm.cellular_tier, CellularTier::NoN15g);
 
