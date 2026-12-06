@@ -14,11 +14,11 @@ When both Wi-Fi and 5G/LTE WWAN are connected at the same time on a Linux laptop
 - **5G RRC_IDLE aware:** Sends a 4-packet ICMP burst across `1.1.1.1` and `9.9.9.9` and uses median RTT + outlier-resistant MAD jitter so the ~300 ms cellular radio wakeup on packet #1 does not distort 5G latency.
 - **Hysteresis and dampening:** Fast failover on Wi-Fi degradation (or immediate failover on 100% loss / captive portal), conservative recovery back to Wi-Fi (4 consecutive clean rounds, minimum 30 s WWAN hold timer, and head-to-head check so you do not drop from 14 ms 5G SA back onto a sluggish 150 ms hotel Wi-Fi). Emergency failback ignores the hold timer if WWAN itself degrades.
 - **Zero disconnects, zero disk writes:** Updates only the Wi-Fi device's runtime metrics (`nmcli device modify <wifi> ipv4.route-metric ... ipv6.route-metric ... ipv4.dns-priority ... ipv6.dns-priority ...`) relative to WWAN's live metric from `/proc/net/route`. Wi-Fi association, DHCP lease, and LAN access stay intact, and the WWAN static MBIM bearer is never disturbed.
-- **Tireless cellular self-healing ladder:** If Wi-Fi is absent or also degraded and 5G suffers persistent packet loss (`>= 15%`), high latency (`>= 250 ms`), high jitter (`>= 60 ms`), or weak/noisy signal with elevated latency/jitter, `bestlinkd` automatically escalates through `5g-auto` (`3g|4g|5g` pref `5g`) -> `4g-pref` (`4g|5g` pref `4g` for LTE anchor / NSA) -> `4g-only` (`4g` LTE) -> bearer reconnect (`nmcli connection down/up`), cycling back with backoff if needed. On startup it syncs the modem's current mode so 4G fallback is always restored to `5g-auto` in the background once back on healthy Wi-Fi (or retried after 15 minutes of stable 4G when cellular-only).
+- **Tireless cellular self-healing ladder:** If Wi-Fi is absent or also degraded and 5G suffers persistent packet loss (`>= 15%`), high latency (`>= 250 ms`), high jitter (`>= 60 ms`), or weak/noisy signal with elevated latency/jitter, `bestlinkd` automatically escalates through `5g-auto` (all bands, `3g|4g|5g` pref `5g`) -> `5g-no-n1` (temporarily excludes congested 2100 MHz `ngran-1` DSS so the modem hops onto wide `n78` or `n28`) -> `4g-pref` (restores all bands, `4g|5g` pref `4g` for LTE anchor / NSA) -> `4g-only` (`4g` LTE) -> bearer reconnect (`nmcli connection down/up`), cycling back with backoff if needed. On startup it syncs the modem's current mode/bands so any temporary fallback is always restored to `5g-auto` (all bands) in the background once back on healthy Wi-Fi (or retried after 15 minutes of stable fallback when cellular-only).
 - **Zero idle overhead on Wi-Fi-only:** Sends zero probes when only Wi-Fi is connected; gently monitors WWAN every 8 s when cellular-only so it still self-heals on the road.
 - **Roaming aware:** Checks `mmcli` registration status (`home` vs. `roaming`) and prefers Wi-Fi more strongly when roaming.
 - **Unprivileged:** Runs as a `systemd --user` service using only Rust `std` + `libc = "0.2"`.
-- **GNOME Shell top bar extension:** Optional `bestlinkd@perkelelabs.com` extension (GNOME Shell 46-51, hot-reloadable loader shim) communicating asynchronously over the Unix control socket with live latency + cellular signal display (`%`, RSRP, SINR, dynamic signal icon) and `Auto / Prefer Wi-Fi / Prefer 5G` + `5G Auto / Prefer 4G / 4G Only` menus.
+- **GNOME Shell top bar extension:** Optional `bestlinkd@perkelelabs.com` extension (GNOME Shell 46-51, hot-reloadable loader shim) communicating asynchronously over the Unix control socket with live latency + cellular signal display (`%`, RSRP, SINR, dynamic signal icon) and `Auto / Prefer Wi-Fi / Prefer 5G` + `5G Auto / 5G (no n1) / Prefer 4G / 4G Only` menus.
 
 ## Requirements
 
@@ -34,7 +34,7 @@ bestlinkd probe                 # One-shot concurrent probe of Wi-Fi and WWAN
 bestlinkd status                # Show live daemon status
 bestlinkd status --json         # Machine-readable JSON status
 bestlinkd mode auto|wifi|wwan   # Override link selection at runtime
-bestlinkd cellular 5g|4g-pref|4g # Manually set cellular radio tier
+bestlinkd cellular 5g|5g-no-n1|4g-pref|4g # Manually set cellular radio tier
 bestlinkd run [--interval 3] [--dry-run]
 ```
 

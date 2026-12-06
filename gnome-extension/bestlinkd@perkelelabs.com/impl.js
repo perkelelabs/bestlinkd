@@ -181,7 +181,8 @@ export class BestlinkIndicator {
 
         // Cellular radio tier switcher items
         this._tierItems = {
-            '5g-auto': new PopupMenu.PopupMenuItem('5G Auto'),
+            '5g-auto': new PopupMenu.PopupMenuItem('5G Auto (all bands)'),
+            '5g-no-n1': new PopupMenu.PopupMenuItem('5G (no n1 DSS)'),
             '4g-pref': new PopupMenu.PopupMenuItem('Prefer 4G (NSA)'),
             '4g-only': new PopupMenu.PopupMenuItem('4G Only (LTE)'),
         };

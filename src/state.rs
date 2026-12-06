@@ -55,11 +55,14 @@ impl Mode {
 /// Cellular radio profile ladder used for tireless WWAN self-healing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellularTier {
-    /// Default: allowed `3g|4g|5g`, preferred `5g` (5G SA / NSA / 4G).
+    /// Default: all supported bands enabled, allowed `3g|4g|5g`, preferred `5g` (5G SA / NSA / 4G).
     Auto5g,
-    /// Step 1 fallback: allowed `4g|5g`, preferred `4g` (prefers 4G LTE anchor / 5G NSA).
+    /// Step 1 fallback: same 5G modes, but temporarily excludes `ngran-1` (2100 MHz DSS)
+    /// so the modem hops onto wide `n78` (3500 MHz) or clean `n28` (700 MHz).
+    NoN15g,
+    /// Step 2 fallback: all bands restored, allowed `4g|5g`, preferred `4g` (LTE anchor / 5G NSA).
     Prefer4g,
-    /// Step 2 fallback: allowed `4g`, preferred `none` (pure 4G LTE, bypasses broken 5G SA).
+    /// Step 3 fallback: all bands restored, allowed `4g`, preferred `none` (pure 4G LTE).
     Only4g,
 }
 
@@ -67,6 +70,7 @@ impl CellularTier {
     pub fn as_str(self) -> &'static str {
         match self {
             CellularTier::Auto5g => "5g-auto",
+            CellularTier::NoN15g => "5g-no-n1",
             CellularTier::Prefer4g => "4g-pref",
             CellularTier::Only4g => "4g-only",
         }
@@ -75,6 +79,7 @@ impl CellularTier {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "5g" | "5g-auto" | "auto" | "sa" => Some(CellularTier::Auto5g),
+            "5g-no-n1" | "no-n1" | "non1" | "n78" => Some(CellularTier::NoN15g),
             "4g-pref" | "nsa" | "prefer4g" => Some(CellularTier::Prefer4g),
             "4g" | "4g-only" | "lte" | "only4g" => Some(CellularTier::Only4g),
             _ => None,
@@ -933,7 +938,7 @@ impl StateMachine {
         }
     }
 
-    /// Evaluate the cellular self-healing ladder (`5g-auto -> 4g-pref -> 4g-only -> reconnect -> cycle`).
+    /// Evaluate the cellular self-healing ladder (`5g-auto -> 5g-no-n1 -> 4g-pref -> 4g-only -> reconnect -> cycle`).
     fn evaluate_wwan_healing(
         &mut self,
         now_ms: u64,
@@ -956,8 +961,10 @@ impl StateMachine {
             }
         }
 
-        let weak_5g_degraded = self.cellular_tier == CellularTier::Auto5g
-            && wwan.warrants_weak_5g_stepdown(&self.cfg, &self.wwan_signal);
+        let weak_5g_degraded = matches!(
+            self.cellular_tier,
+            CellularTier::Auto5g | CellularTier::NoN15g
+        ) && wwan.warrants_weak_5g_stepdown(&self.cfg, &self.wwan_signal);
 
         if !wwan.warrants_wwan_heal(&self.cfg) && !weak_5g_degraded {
             // WWAN is healthy on this tier!
@@ -1004,11 +1011,21 @@ impl StateMachine {
 
         match self.cellular_tier {
             CellularTier::Auto5g => {
+                self.cellular_tier = CellularTier::NoN15g;
+                self.wwan_tier_entered_ms = now_ms;
+                self.reconnected_at_only4g = false;
+                self.last_reason = format!(
+                    "wwan healing: 5g-auto -> 5g-no-n1 ({})",
+                    summarize_probe(wwan)
+                );
+                WwanAction::SetTier(CellularTier::NoN15g)
+            }
+            CellularTier::NoN15g => {
                 self.cellular_tier = CellularTier::Prefer4g;
                 self.wwan_tier_entered_ms = now_ms;
                 self.reconnected_at_only4g = false;
                 self.last_reason = format!(
-                    "wwan healing: 5g-auto -> 4g-pref ({})",
+                    "wwan healing: 5g-no-n1 -> 4g-pref ({})",
                     summarize_probe(wwan)
                 );
                 WwanAction::SetTier(CellularTier::Prefer4g)
@@ -1437,11 +1454,11 @@ mod tests {
     }
 
     #[test]
-    fn tireless_wwan_ladder_escalates_5g_to_4g_pref_to_4g_only_to_reconnect_and_cycles() {
+    fn tireless_wwan_ladder_escalates_5g_to_no_n1_to_4g_pref_to_4g_only_to_reconnect_and_cycles() {
         let mut sm = StateMachine::new(Config::default());
         let bad = lossy_wwan(25.0);
 
-        // 3 consecutive lossy rounds on 5g-auto -> escalates to 4g-pref.
+        // 3 consecutive lossy rounds on 5g-auto -> escalates to 5g-no-n1.
         assert_eq!(
             sm.step(TickInput { now_ms: 1_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) }).wwan_action,
             WwanAction::None
@@ -1450,9 +1467,9 @@ mod tests {
             sm.step(TickInput { now_ms: 4_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) }).wwan_action,
             WwanAction::None
         );
-        let d1 = sm.step(TickInput { now_ms: 7_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
-        assert_eq!(d1.wwan_action, WwanAction::SetTier(CellularTier::Prefer4g));
-        assert_eq!(sm.cellular_tier, CellularTier::Prefer4g);
+        let d0 = sm.step(TickInput { now_ms: 7_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+        assert_eq!(d0.wwan_action, WwanAction::SetTier(CellularTier::NoN15g));
+        assert_eq!(sm.cellular_tier, CellularTier::NoN15g);
 
         // During 20s settle window, must NOT escalate again!
         for t in [10_000, 15_000, 20_000, 25_000] {
@@ -1460,23 +1477,30 @@ mod tests {
             assert_eq!(d.wwan_action, WwanAction::None);
         }
 
-        // After settle (t >= 27_000), 3 more bad rounds -> escalates to 4g-only.
+        // After settle (t >= 27_000), 3 more bad rounds -> escalates to 4g-pref.
         sm.step(TickInput { now_ms: 28_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
         sm.step(TickInput { now_ms: 31_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
-        let d2 = sm.step(TickInput { now_ms: 34_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+        let d1 = sm.step(TickInput { now_ms: 34_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+        assert_eq!(d1.wwan_action, WwanAction::SetTier(CellularTier::Prefer4g));
+        assert_eq!(sm.cellular_tier, CellularTier::Prefer4g);
+
+        // After settle (t >= 54_000), 3 more bad rounds -> escalates to 4g-only.
+        sm.step(TickInput { now_ms: 55_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+        sm.step(TickInput { now_ms: 58_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+        let d2 = sm.step(TickInput { now_ms: 61_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
         assert_eq!(d2.wwan_action, WwanAction::SetTier(CellularTier::Only4g));
         assert_eq!(sm.cellular_tier, CellularTier::Only4g);
 
-        // After settle (t >= 54_000), 3 more bad rounds -> ReconnectBearer.
-        sm.step(TickInput { now_ms: 55_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
-        sm.step(TickInput { now_ms: 58_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
-        let d3 = sm.step(TickInput { now_ms: 61_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+        // After settle (t >= 81_000), 3 more bad rounds -> ReconnectBearer.
+        sm.step(TickInput { now_ms: 82_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+        sm.step(TickInput { now_ms: 85_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+        let d3 = sm.step(TickInput { now_ms: 88_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
         assert_eq!(d3.wwan_action, WwanAction::ReconnectBearer);
 
-        // After 60s cycle backoff (t >= 121_000), 3 more bad rounds -> cycles back to 5g-auto tirelessly!
-        sm.step(TickInput { now_ms: 122_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
-        sm.step(TickInput { now_ms: 125_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
-        let d4 = sm.step(TickInput { now_ms: 128_000, avail: wwan_only(), wifi: None, wwan: Some(bad) });
+        // After 60s cycle backoff (t >= 148_000), 3 more bad rounds -> cycles back to 5g-auto tirelessly!
+        sm.step(TickInput { now_ms: 149_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+        sm.step(TickInput { now_ms: 152_000, avail: wwan_only(), wifi: None, wwan: Some(bad.clone()) });
+        let d4 = sm.step(TickInput { now_ms: 155_000, avail: wwan_only(), wifi: None, wwan: Some(bad) });
         assert_eq!(d4.wwan_action, WwanAction::SetTier(CellularTier::Auto5g));
         assert_eq!(sm.cellular_tier, CellularTier::Auto5g);
     }
@@ -1488,19 +1512,19 @@ mod tests {
         let worse_sa = lossy_wwan(35.0);
 
         // 3 rounds where BOTH Wi-Fi and 5G SA are bad (and SA is worse, so traffic stays on Wi-Fi)
-        // -> escalates WWAN to 4g-pref in the background while keeping Wi-Fi active!
+        // -> escalates WWAN to 5g-no-n1 in the background while keeping Wi-Fi active!
         sm.step(TickInput { now_ms: 1_000, avail: both_up(), wifi: Some(laggy_wifi.clone()), wwan: Some(worse_sa.clone()) });
         sm.step(TickInput { now_ms: 4_000, avail: both_up(), wifi: Some(laggy_wifi.clone()), wwan: Some(worse_sa.clone()) });
         let d = sm.step(TickInput { now_ms: 7_000, avail: both_up(), wifi: Some(laggy_wifi.clone()), wwan: Some(worse_sa) });
         assert_eq!(d.target_link, Some(Link::Wifi));
-        assert_eq!(d.wwan_action, WwanAction::SetTier(CellularTier::Prefer4g));
+        assert_eq!(d.wwan_action, WwanAction::SetTier(CellularTier::NoN15g));
 
-        // Now WWAN on 4G-pref / NSA is crisp (22ms, 0% loss) -> immediately switches traffic to WWAN!
+        // Now WWAN on 5g-no-n1 (n78+n28) is crisp (14ms, 0% loss) -> immediately switches traffic to WWAN!
         let d_win = sm.step(TickInput {
             now_ms: 28_000,
             avail: both_up(),
             wifi: Some(laggy_wifi),
-            wwan: Some(good_wwan(22.0)),
+            wwan: Some(good_wwan(14.0)),
         });
         assert_eq!(d_win.target_link, Some(Link::Wwan));
         assert!(d_win.switched);
@@ -1734,7 +1758,7 @@ mod tests {
         sm.step(TickInput { now_ms: 1_000, avail: wwan_only(), wifi: None, wwan: Some(choppy_wwan.clone()) });
         sm.step(TickInput { now_ms: 4_000, avail: wwan_only(), wifi: None, wwan: Some(choppy_wwan.clone()) });
         let d = sm.step(TickInput { now_ms: 7_000, avail: wwan_only(), wifi: None, wwan: Some(choppy_wwan) });
-        assert_eq!(d.wwan_action, WwanAction::SetTier(CellularTier::Prefer4g));
+        assert_eq!(d.wwan_action, WwanAction::SetTier(CellularTier::NoN15g));
     }
 
     #[test]
@@ -1746,7 +1770,7 @@ mod tests {
             sinr_db: Some(2.5),
         });
 
-        // Fast 5G (15ms, 4ms jitter) despite weak signal must NOT disruptively switch to 4G.
+        // Fast 5G (15ms, 4ms jitter) despite weak signal must NOT disruptively switch.
         for i in 0..5 {
             let d = sm.step(TickInput {
                 now_ms: 1_000 + i * 4_000,
@@ -1757,7 +1781,7 @@ mod tests {
             assert_eq!(d.wwan_action, WwanAction::None);
         }
 
-        // Weak 5G with elevated latency/jitter (e.g. indoor edge-of-cell 5G) steps down to 4g-pref.
+        // Weak 5G with elevated latency/jitter (e.g. polluted indoor n1 DSS) steps to 5g-no-n1 first!
         let sluggish_edge_5g = ProbeResult {
             loss_pct: 0.0,
             median_rtt_ms: Some(95.0),
@@ -1769,14 +1793,14 @@ mod tests {
         sm.step(TickInput { now_ms: 25_000, avail: wwan_only(), wifi: None, wwan: Some(sluggish_edge_5g.clone()) });
         sm.step(TickInput { now_ms: 29_000, avail: wwan_only(), wifi: None, wwan: Some(sluggish_edge_5g.clone()) });
         let d = sm.step(TickInput { now_ms: 33_000, avail: wwan_only(), wifi: None, wwan: Some(sluggish_edge_5g) });
-        assert_eq!(d.wwan_action, WwanAction::SetTier(CellularTier::Prefer4g));
+        assert_eq!(d.wwan_action, WwanAction::SetTier(CellularTier::NoN15g));
     }
 
     #[test]
     fn sync_cellular_tier_at_startup_restores_5g_in_background() {
         let mut sm = StateMachine::new(Config::default());
-        sm.sync_cellular_tier(CellularTier::Only4g, 1_000);
-        assert_eq!(sm.cellular_tier, CellularTier::Only4g);
+        sm.sync_cellular_tier(CellularTier::NoN15g, 1_000);
+        assert_eq!(sm.cellular_tier, CellularTier::NoN15g);
 
         sm.step(TickInput {
             now_ms: 2_000,

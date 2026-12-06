@@ -95,13 +95,80 @@ pub fn apply_wifi_steering(wifi_nm_device: &str, route_metric: u32, dns_priority
     Ok(())
 }
 
-/// Switch cellular allowed/preferred radio modes via ModemManager (`mmcli`).
+/// Switch cellular allowed/preferred radio modes (and `ngran-1` band mask) via ModemManager (`mmcli`).
 pub fn apply_cellular_tier(tier: CellularTier) -> io::Result<()> {
     let (allowed, preferred) = match tier {
-        CellularTier::Auto5g => ("3g|4g|5g", "5g"),
+        CellularTier::Auto5g | CellularTier::NoN15g => ("3g|4g|5g", "5g"),
         CellularTier::Prefer4g => ("4g|5g", "4g"),
         CellularTier::Only4g => ("4g", "none"),
     };
+
+    // Inspect current/supported bands so we only touch bands when switching into or out of `5g-no-n1`.
+    let band_state = Command::new("mmcli")
+        .args(["-m", "any", "-K"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_mmcli_bands(&String::from_utf8_lossy(&o.stdout)));
+
+    if tier == CellularTier::NoN15g {
+        let Some((supported, current)) = band_state else {
+            return Err(io::Error::other(
+                "mmcli failed to query modem bands for 5g-no-n1",
+            ));
+        };
+        let source = if !current.is_empty() {
+            &current
+        } else {
+            &supported
+        };
+        let Some(filtered) = bands_without_n1(source) else {
+            return Err(io::Error::other(
+                "modem has no alternative 5G bands besides ngran-1",
+            ));
+        };
+        let out = Command::new("mmcli")
+            .args([
+                "-m",
+                "any",
+                &format!("--set-allowed-modes={allowed}"),
+                &format!("--set-preferred-mode={preferred}"),
+            ])
+            .output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!(
+                "mmcli set-allowed-modes ({}) failed: {}",
+                tier.as_str(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        let bout = Command::new("mmcli")
+            .args(["-m", "any", &format!("--set-current-bands={filtered}")])
+            .output()?;
+        if !bout.status.success() {
+            return Err(io::Error::other(format!(
+                "mmcli set-current-bands (5g-no-n1) failed: {}",
+                String::from_utf8_lossy(&bout.stderr).trim()
+            )));
+        }
+        return Ok(());
+    }
+
+    // For all other tiers (`5g-auto`, `4g-pref`, `4g-only`), restore all default bands (`any`)
+    // if `ngran-1` was previously masked off.
+    if let Some((supported, current)) = band_state
+        && is_n1_masked(&supported, &current)
+    {
+        let bout = Command::new("mmcli")
+            .args(["-m", "any", "--set-current-bands=any"])
+            .output()?;
+        if !bout.status.success() {
+            return Err(io::Error::other(format!(
+                "mmcli set-current-bands=any failed: {}",
+                String::from_utf8_lossy(&bout.stderr).trim()
+            )));
+        }
+    }
 
     let out = Command::new("mmcli")
         .args([
@@ -277,6 +344,7 @@ pub fn parse_nmcli_device_show(
 pub fn parse_mmcli_info(output: &str) -> ModemInfo {
     let mut info = ModemInfo::default();
     let mut techs: Vec<String> = Vec::new();
+    let (supported_bands, current_bands) = parse_mmcli_bands(output);
 
     for line in output.lines() {
         let line = line.trim();
@@ -301,10 +369,60 @@ pub fn parse_mmcli_info(output: &str) -> ModemInfo {
         }
     }
 
+    if info.current_tier == Some(CellularTier::Auto5g)
+        && is_n1_masked(&supported_bands, &current_bands)
+    {
+        info.current_tier = Some(CellularTier::NoN15g);
+    }
+
     if !techs.is_empty() {
         info.access_tech = Some(techs.join("+"));
     }
     info
+}
+
+/// Pure parser for `modem.generic.supported-bands.value[...]` and `current-bands.value[...]`.
+pub fn parse_mmcli_bands(output: &str) -> (Vec<String>, Vec<String>) {
+    let mut supported = Vec::new();
+    let mut current = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if val.is_empty() || val == "--" {
+            continue;
+        }
+        if key.starts_with("modem.generic.supported-bands.value[") {
+            supported.push(val.to_string());
+        } else if key.starts_with("modem.generic.current-bands.value[") {
+            current.push(val.to_string());
+        }
+    }
+    (supported, current)
+}
+
+/// Returns true when the modem supports `ngran-1` but it is currently excluded from `current_bands`.
+pub fn is_n1_masked(supported: &[String], current: &[String]) -> bool {
+    supported.iter().any(|b| b == "ngran-1")
+        && !current.is_empty()
+        && !current.iter().any(|b| b == "ngran-1")
+}
+
+/// Pure band filter that drops `ngran-1` only when at least one other `ngran-*` band remains.
+pub fn bands_without_n1(bands: &[String]) -> Option<String> {
+    let filtered: Vec<&str> = bands
+        .iter()
+        .map(String::as_str)
+        .filter(|&b| b != "ngran-1")
+        .collect();
+    let has_other_5g = filtered.iter().any(|b| b.starts_with("ngran-"));
+    if !has_other_5g {
+        return None;
+    }
+    Some(filtered.join("|"))
 }
 
 /// Pure parser for `modem.generic.current-modes` (e.g. `allowed: 3g, 4g, 5g; preferred: 5g`).
@@ -539,6 +657,34 @@ modem.signal.5g.snr               : --
         assert_eq!(
             parse_mmcli_signal(lte_sample, Some("lte")),
             (Some(15), Some(-86.0), Some(14.0))
+        );
+    }
+
+    #[test]
+    fn detects_and_filters_ngran_1_band_mask() {
+        let masked_sample = "\
+modem.generic.supported-bands.value[1] : eutran-1
+modem.generic.supported-bands.value[2] : ngran-1
+modem.generic.supported-bands.value[3] : ngran-28
+modem.generic.supported-bands.value[4] : ngran-78
+modem.generic.current-bands.value[1] : eutran-1
+modem.generic.current-bands.value[2] : ngran-28
+modem.generic.current-bands.value[3] : ngran-78
+modem.generic.current-modes : allowed: 3g, 4g, 5g; preferred: 5g
+";
+        let info = parse_mmcli_info(masked_sample);
+        assert_eq!(info.current_tier, Some(CellularTier::NoN15g));
+
+        let (supported, current) = parse_mmcli_bands(masked_sample);
+        assert!(is_n1_masked(&supported, &current));
+        assert_eq!(
+            bands_without_n1(&supported).as_deref(),
+            Some("eutran-1|ngran-28|ngran-78")
+        );
+        // Must refuse to strip ngran-1 if no other 5G band exists.
+        assert_eq!(
+            bands_without_n1(&["eutran-1".to_string(), "ngran-1".to_string()]),
+            None
         );
     }
 }

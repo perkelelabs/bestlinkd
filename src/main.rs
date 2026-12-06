@@ -81,7 +81,7 @@ Usage:
   bestlinkd run [--interval <sec>] [--dry-run]   Run the steering daemon
   bestlinkd status [--json]                      Show live daemon status
   bestlinkd mode <auto|wifi|wwan>                Set steering mode
-  bestlinkd cellular <5g|4g-pref|4g>             Set cellular radio tier
+  bestlinkd cellular <5g|5g-no-n1|4g-pref|4g>    Set cellular radio tier
   bestlinkd probe                                One-shot live probe of Wi-Fi and WWAN
   bestlinkd help                                 Show this help"
     );
@@ -207,10 +207,12 @@ fn cmd_mode(args: &[String]) -> Result<(), String> {
 
 fn cmd_cellular(args: &[String]) -> Result<(), String> {
     let Some(val) = args.first() else {
-        return Err("missing cellular tier (expected: 5g, 4g-pref, or 4g)".to_string());
+        return Err("missing cellular tier (expected: 5g, 5g-no-n1, 4g-pref, or 4g)".to_string());
     };
     let Some(tier) = CellularTier::parse(val) else {
-        return Err(format!("invalid cellular tier '{val}' (expected: 5g, 4g-pref, or 4g)"));
+        return Err(format!(
+            "invalid cellular tier '{val}' (expected: 5g, 5g-no-n1, 4g-pref, or 4g)"
+        ));
     };
     let resp = send_ipc(&format!("cellular {}", tier.as_str()))?;
     print!("{resp}");
