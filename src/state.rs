@@ -82,6 +82,36 @@ impl CellularTier {
     }
 }
 
+/// Cellular radio signal snapshot from ModemManager (`mmcli`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CellularSignal {
+    /// ModemManager normalized signal quality percentage (0..=100).
+    pub quality_pct: Option<u8>,
+    /// Serving 5G/LTE Reference Signal Received Power in dBm (e.g. -101.0).
+    pub rsrp_dbm: Option<f64>,
+    /// Serving 5G/LTE Signal-to-Interference-plus-Noise Ratio in dB (e.g. 3.5).
+    pub sinr_db: Option<f64>,
+}
+
+impl CellularSignal {
+    /// Returns true when the radio is in weak/noisy edge-of-cell conditions.
+    pub fn is_weak(&self) -> bool {
+        if let Some(sinr) = self.sinr_db
+            && sinr <= 3.0 {
+                return true;
+            }
+        if let Some(rsrp) = self.rsrp_dbm
+            && rsrp <= -105.0 {
+                return true;
+            }
+        if let Some(pct) = self.quality_pct
+            && pct <= 20 {
+                return true;
+            }
+        false
+    }
+}
+
 /// Action the daemon should execute on the cellular modem for self-healing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WwanAction {
@@ -178,16 +208,14 @@ impl ProbeResult {
         if self.loss_pct >= cfg.fail_loss_pct {
             return true;
         }
-        if let Some(rtt) = self.median_rtt_ms {
-            if rtt >= cfg.fail_rtt_ms {
+        if let Some(rtt) = self.median_rtt_ms
+            && rtt >= cfg.fail_rtt_ms {
                 return true;
             }
-        }
-        if let Some(jitter) = self.jitter_ms {
-            if jitter >= cfg.fail_jitter_ms {
+        if let Some(jitter) = self.jitter_ms
+            && jitter >= cfg.fail_jitter_ms {
                 return true;
             }
-        }
         false
     }
 
@@ -202,12 +230,30 @@ impl ProbeResult {
         if self.loss_pct >= cfg.wwan_heal_loss_pct {
             return true;
         }
-        if let Some(rtt) = self.median_rtt_ms {
-            if rtt >= cfg.wwan_heal_rtt_ms {
+        if let Some(rtt) = self.median_rtt_ms
+            && rtt >= cfg.wwan_heal_rtt_ms {
                 return true;
             }
-        }
+        if let Some(jitter) = self.jitter_ms
+            && jitter >= cfg.wwan_heal_jitter_ms {
+                return true;
+            }
         false
+    }
+
+    /// Returns true when a weak/noisy 5G cell is visibly hurting latency or jitter,
+    /// justifying a step down from 5G to 4G-pref without disturbing fast 5G links.
+    pub fn warrants_weak_5g_stepdown(&self, cfg: &Config, signal: &CellularSignal) -> bool {
+        if !signal.is_weak() {
+            return false;
+        }
+        let elevated_rtt = self
+            .median_rtt_ms
+            .is_some_and(|rtt| rtt >= cfg.wwan_weak_signal_rtt_ms);
+        let elevated_jitter = self
+            .jitter_ms
+            .is_some_and(|j| j >= cfg.wwan_weak_signal_jitter_ms);
+        elevated_rtt || elevated_jitter
     }
 
     /// Returns true if the link meets the stricter recovery thresholds.
@@ -227,16 +273,14 @@ impl ProbeResult {
         if rtt > cfg.recover_rtt_ms {
             return false;
         }
-        if let Some(jitter) = self.jitter_ms {
-            if jitter > cfg.recover_jitter_ms {
+        if let Some(jitter) = self.jitter_ms
+            && jitter > cfg.recover_jitter_ms {
                 return false;
             }
-        }
-        if let Some(rssi) = self.rssi_dbm {
-            if rssi < cfg.recover_min_rssi_dbm {
+        if let Some(rssi) = self.rssi_dbm
+            && rssi < cfg.recover_min_rssi_dbm {
                 return false;
             }
-        }
         true
     }
 
@@ -305,6 +349,12 @@ pub struct Config {
     pub wwan_heal_loss_pct: f64,
     /// WWAN median RTT (ms) that triggers cellular RAT fallback ladder when Wi-Fi cannot save us.
     pub wwan_heal_rtt_ms: f64,
+    /// WWAN jitter (ms) that triggers cellular RAT fallback ladder when Wi-Fi cannot save us.
+    pub wwan_heal_jitter_ms: f64,
+    /// Elevated median RTT (ms) that triggers a 5G -> 4G step-down when cellular signal is weak/noisy.
+    pub wwan_weak_signal_rtt_ms: f64,
+    /// Elevated jitter (ms) that triggers a 5G -> 4G step-down when cellular signal is weak/noisy.
+    pub wwan_weak_signal_jitter_ms: f64,
     /// Consecutive bad WWAN rounds before escalating to the next cellular tier.
     pub wwan_heal_consecutive: u32,
     /// Cooldown (ms) after a cellular mode switch / bearer reconnect to let the modem settle.
@@ -337,7 +387,10 @@ impl Default for Config {
             wwan_roaming: false,
 
             wwan_heal_loss_pct: 15.0,
-            wwan_heal_rtt_ms: 300.0,
+            wwan_heal_rtt_ms: 250.0,
+            wwan_heal_jitter_ms: 60.0,
+            wwan_weak_signal_rtt_ms: 80.0,
+            wwan_weak_signal_jitter_ms: 25.0,
             wwan_heal_consecutive: 3,
             wwan_settle_ms: 20_000,
             wwan_cycle_backoff_ms: 60_000,
@@ -416,6 +469,7 @@ pub struct StateMachine {
 
     // Cellular self-healing ladder state.
     pub cellular_tier: CellularTier,
+    pub wwan_signal: CellularSignal,
     pub wwan_heal_streak: u32,
     pub wwan_heal_count: u64,
     pub last_wwan_action_ms: u64,
@@ -440,6 +494,7 @@ impl StateMachine {
             last_wwan: None,
             wwan_from_failover: false,
             cellular_tier: CellularTier::Auto5g,
+            wwan_signal: CellularSignal::default(),
             wwan_heal_streak: 0,
             wwan_heal_count: 0,
             last_wwan_action_ms: 0,
@@ -466,6 +521,20 @@ impl StateMachine {
         self.has_taken_wwan_action = true;
         self.wwan_heal_streak = 0;
         self.reconnected_at_only4g = false;
+    }
+
+    /// Synchronize the initial cellular tier from ModemManager's live `current-modes`
+    /// before the daemon has taken any action of its own.
+    pub fn sync_cellular_tier(&mut self, detected: CellularTier, now_ms: u64) {
+        if !self.has_taken_wwan_action && self.cellular_tier != detected {
+            self.cellular_tier = detected;
+            self.wwan_tier_entered_ms = now_ms;
+        }
+    }
+
+    /// Update the latest cellular signal reading (RSRP, SINR, quality %) from ModemManager.
+    pub fn update_wwan_signal(&mut self, signal: CellularSignal) {
+        self.wwan_signal = signal;
     }
 
     /// Compute desired Wi-Fi route metric and DNS priority relative to live WWAN metric.
@@ -537,6 +606,7 @@ impl StateMachine {
                 let switched = self.active.is_some();
                 self.active = None;
                 self.reset_streaks();
+                self.wwan_heal_streak = 0;
                 self.last_reason = "no active uplink".to_string();
                 return Decision {
                     target_link: None,
@@ -565,15 +635,14 @@ impl StateMachine {
                 self.wifi_bad_streak = 0;
                 self.wifi_good_streak = 0;
                 let wwan_action = self.evaluate_wwan_healing(input.now_ms, input.wwan.as_ref(), false);
-                if let Some(ref wwan) = input.wwan {
-                    if wwan_action == WwanAction::None && !switched {
+                if let Some(ref wwan) = input.wwan
+                    && wwan_action == WwanAction::None && !switched {
                         self.last_reason = format!(
                             "wwan only [{}] ({})",
                             self.cellular_tier.as_str(),
                             summarize_probe(wwan)
                         );
                     }
-                }
                 return Decision {
                     target_link: Some(Link::Wwan),
                     switched,
@@ -887,7 +956,10 @@ impl StateMachine {
             }
         }
 
-        if !wwan.warrants_wwan_heal(&self.cfg) {
+        let weak_5g_degraded = self.cellular_tier == CellularTier::Auto5g
+            && wwan.warrants_weak_5g_stepdown(&self.cfg, &self.wwan_signal);
+
+        if !wwan.warrants_wwan_heal(&self.cfg) && !weak_5g_degraded {
             // WWAN is healthy on this tier!
             self.wwan_heal_streak = 0;
             self.reconnected_at_only4g = false;
@@ -1645,5 +1717,81 @@ mod tests {
             }
         }
         assert!(healed, "persistent WWAN UDP DNS failure should trigger self-healing");
+    }
+
+    #[test]
+    fn wwan_high_jitter_triggers_cellular_self_heal() {
+        let mut sm = StateMachine::new(Config::default());
+        let choppy_wwan = ProbeResult {
+            loss_pct: 0.0,
+            median_rtt_ms: Some(45.0),
+            jitter_ms: Some(75.0),
+            http: HttpStatus::Ok,
+            dns: DnsStatus::Ok,
+            rssi_dbm: None,
+        };
+
+        sm.step(TickInput { now_ms: 1_000, avail: wwan_only(), wifi: None, wwan: Some(choppy_wwan.clone()) });
+        sm.step(TickInput { now_ms: 4_000, avail: wwan_only(), wifi: None, wwan: Some(choppy_wwan.clone()) });
+        let d = sm.step(TickInput { now_ms: 7_000, avail: wwan_only(), wifi: None, wwan: Some(choppy_wwan) });
+        assert_eq!(d.wwan_action, WwanAction::SetTier(CellularTier::Prefer4g));
+    }
+
+    #[test]
+    fn weak_5g_signal_steps_down_only_when_latency_or_jitter_is_elevated() {
+        let mut sm = StateMachine::new(Config::default());
+        sm.update_wwan_signal(CellularSignal {
+            quality_pct: Some(14),
+            rsrp_dbm: Some(-102.0),
+            sinr_db: Some(2.5),
+        });
+
+        // Fast 5G (15ms, 4ms jitter) despite weak signal must NOT disruptively switch to 4G.
+        for i in 0..5 {
+            let d = sm.step(TickInput {
+                now_ms: 1_000 + i * 4_000,
+                avail: wwan_only(),
+                wifi: None,
+                wwan: Some(good_wwan(15.0)),
+            });
+            assert_eq!(d.wwan_action, WwanAction::None);
+        }
+
+        // Weak 5G with elevated latency/jitter (e.g. indoor edge-of-cell 5G) steps down to 4g-pref.
+        let sluggish_edge_5g = ProbeResult {
+            loss_pct: 0.0,
+            median_rtt_ms: Some(95.0),
+            jitter_ms: Some(28.0),
+            http: HttpStatus::Ok,
+            dns: DnsStatus::Ok,
+            rssi_dbm: None,
+        };
+        sm.step(TickInput { now_ms: 25_000, avail: wwan_only(), wifi: None, wwan: Some(sluggish_edge_5g.clone()) });
+        sm.step(TickInput { now_ms: 29_000, avail: wwan_only(), wifi: None, wwan: Some(sluggish_edge_5g.clone()) });
+        let d = sm.step(TickInput { now_ms: 33_000, avail: wwan_only(), wifi: None, wwan: Some(sluggish_edge_5g) });
+        assert_eq!(d.wwan_action, WwanAction::SetTier(CellularTier::Prefer4g));
+    }
+
+    #[test]
+    fn sync_cellular_tier_at_startup_restores_5g_in_background() {
+        let mut sm = StateMachine::new(Config::default());
+        sm.sync_cellular_tier(CellularTier::Only4g, 1_000);
+        assert_eq!(sm.cellular_tier, CellularTier::Only4g);
+
+        sm.step(TickInput {
+            now_ms: 2_000,
+            avail: both_up(),
+            wifi: Some(good_wifi(10.0)),
+            wwan: None,
+        });
+
+        let d = sm.step(TickInput {
+            now_ms: 65_000,
+            avail: both_up(),
+            wifi: Some(good_wifi(10.0)),
+            wwan: None,
+        });
+        assert_eq!(d.wwan_action, WwanAction::SetTier(CellularTier::Auto5g));
+        assert_eq!(sm.cellular_tier, CellularTier::Auto5g);
     }
 }

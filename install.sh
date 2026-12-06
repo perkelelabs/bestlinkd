@@ -21,15 +21,21 @@ echo "==> Installing systemd --user service"
 mkdir -p "$UNIT_DIR"
 cp "$ROOT/systemd/bestlinkd.service" "$UNIT_DIR/bestlinkd.service"
 systemctl --user daemon-reload
-systemctl --user enable --now bestlinkd.service
+systemctl --user enable bestlinkd.service
+systemctl --user restart bestlinkd.service
 
 if [[ -d "$EXT_SRC" ]] && command -v gnome-shell >/dev/null 2>&1; then
     echo "==> Installing GNOME Shell extension ($EXT_UUID)"
     mkdir -p "$(dirname "$EXT_DST")"
     rm -rf "$EXT_DST"
     cp -r "$EXT_SRC" "$EXT_DST"
-    if gnome-extensions enable "$EXT_UUID" 2>/dev/null; then
-        echo "    Extension enabled."
+    if gnome-extensions info "$EXT_UUID" >/dev/null 2>&1; then
+        gnome-extensions disable "$EXT_UUID" 2>/dev/null || true
+        if gnome-extensions enable "$EXT_UUID" 2>/dev/null; then
+            echo "    Extension reloaded."
+        else
+            echo "    Extension copied to $EXT_DST (enable with: gnome-extensions enable $EXT_UUID)"
+        fi
     else
         echo "    Extension copied to $EXT_DST (log out and back in on Wayland to load it, then run: gnome-extensions enable $EXT_UUID)"
     fi

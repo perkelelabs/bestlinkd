@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use crate::nm::{ModemInfo, UplinkSnapshot};
 use crate::probe::ProbeConfig;
 use crate::state::{
-    CellularTier, Config, Link, LinkAvailability, Mode, ProbePlan, ProbeResult, StateMachine,
-    TickInput, WwanAction, summarize_probe,
+    CellularSignal, CellularTier, Config, Link, LinkAvailability, Mode, ProbePlan, ProbeResult,
+    StateMachine, TickInput, WwanAction, summarize_probe,
 };
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -37,11 +37,10 @@ struct SharedState {
 }
 
 fn socket_path() -> PathBuf {
-    if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
-        if !dir.is_empty() {
+    if let Ok(dir) = env::var("XDG_RUNTIME_DIR")
+        && !dir.is_empty() {
             return PathBuf::from(dir).join("bestlinkd.sock");
         }
-    }
     let uid = unsafe { libc::geteuid() };
     PathBuf::from(format!("/tmp/bestlinkd-{uid}.sock"))
 }
@@ -130,15 +129,22 @@ fn cmd_probe() -> Result<(), String> {
 
     match (&uplinks.wwan, wwan_res) {
         (Some(dev), Some(Ok(p))) => {
-            let modem = nm::query_modem_info();
+            let modem = nm::query_modem_info(false);
             let tech = modem.access_tech.as_deref().unwrap_or("unknown");
+            let sig = format_cellular_signal(&modem.signal);
+            let sig_part = if sig.is_empty() {
+                String::new()
+            } else {
+                format!(" signal=({sig})")
+            };
             println!(
-                "WWAN   {} ({}) tech={} metric={:?} roaming={} -> {} [http={}, dns={}, score={:.1}]",
+                "WWAN   {} ({}) tech={} metric={:?} roaming={}{} -> {} [http={}, dns={}, score={:.1}]",
                 dev.ip_iface,
                 dev.connection,
                 tech,
                 dev.route_metric,
                 modem.roaming,
+                sig_part,
                 summarize_probe(&p),
                 p.http.as_str(),
                 p.dns.as_str(),
@@ -302,15 +308,41 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             wwan_up: uplinks.wwan.as_ref().is_some_and(|c| c.route_metric.is_some()),
         };
 
-        // Refresh cellular roaming + access tech periodically when WWAN is present.
-        if uplinks.wwan.is_some() && last_modem_check.elapsed() >= Duration::from_secs(30) {
-            let info = nm::query_modem_info();
+        // Refresh cellular roaming, access tech, current modes, and RSRP/SINR periodically.
+        let modem_poll_interval = {
+            let guard = shared.0.lock().unwrap();
+            if guard.sm.active == Some(Link::Wwan) {
+                Duration::from_secs(15)
+            } else {
+                Duration::from_secs(30)
+            }
+        };
+        if uplinks.wwan.is_none() {
+            let mut guard = shared.0.lock().unwrap();
+            if guard.modem != ModemInfo::default() {
+                guard.modem = ModemInfo::default();
+                guard.sm.update_wwan_signal(CellularSignal::default());
+            }
+        } else if last_modem_check.elapsed() >= modem_poll_interval {
+            let info = nm::query_modem_info(true);
             last_modem_check = Instant::now();
             let mut guard = shared.0.lock().unwrap();
+            let now_ms = guard.started_at.elapsed().as_millis() as u64;
             if guard.sm.cfg.wwan_roaming != info.roaming {
                 eprintln!("[bestlinkd] wwan roaming={}", info.roaming);
                 guard.sm.cfg.wwan_roaming = info.roaming;
             }
+            if let Some(detected_tier) = info.current_tier {
+                let prev = guard.sm.cellular_tier;
+                guard.sm.sync_cellular_tier(detected_tier, now_ms);
+                if guard.sm.cellular_tier != prev {
+                    eprintln!(
+                        "[bestlinkd] synced initial cellular tier from modem: {}",
+                        guard.sm.cellular_tier.as_str()
+                    );
+                }
+            }
+            guard.sm.update_wwan_signal(info.signal);
             guard.modem = info;
         }
 
@@ -482,6 +514,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     }
 
     eprintln!("[bestlinkd] shutting down");
+    nm::disable_modem_signal_polling();
     let _ = ipc_thread.join();
     let _ = std::fs::remove_file(&sock_path);
     Ok(())
@@ -654,20 +687,41 @@ fn format_human_status(st: &SharedState) -> String {
                 .map(summarize_probe)
                 .unwrap_or_else(|| "not probed (idle)".to_string());
             let tech = st.modem.access_tech.as_deref().unwrap_or("unknown");
+            let sig = format_cellular_signal(&st.modem.signal);
+            let sig_part = if sig.is_empty() {
+                String::new()
+            } else {
+                format!(" signal=({sig})")
+            };
             s.push_str(&format!(
-                "wwan:     {} ({}) tech={} tier={} metric={:?} roaming={} | {probe_s}\n",
+                "wwan:     {} ({}) tech={} tier={} metric={:?} roaming={}{} | {probe_s}\n",
                 dev.ip_iface,
                 dev.connection,
                 tech,
                 st.sm.cellular_tier.as_str(),
                 dev.route_metric,
-                st.sm.cfg.wwan_roaming
+                st.sm.cfg.wwan_roaming,
+                sig_part
             ));
         }
         None => s.push_str("wwan:     disconnected\n"),
     }
 
     s
+}
+
+fn format_cellular_signal(sig: &crate::state::CellularSignal) -> String {
+    let mut parts = Vec::new();
+    if let Some(pct) = sig.quality_pct {
+        parts.push(format!("{pct}%"));
+    }
+    if let Some(rsrp) = sig.rsrp_dbm {
+        parts.push(format!("{rsrp:.0}dBm"));
+    }
+    if let Some(sinr) = sig.sinr_db {
+        parts.push(format!("{sinr:.1}dB"));
+    }
+    parts.join(", ")
 }
 
 fn format_json_status(st: &SharedState) -> String {
@@ -709,9 +763,27 @@ fn format_json_status(st: &SharedState) -> String {
         .as_ref()
         .map(|t| format!("\"{}\"", json_escape(t)))
         .unwrap_or_else(|| "null".to_string());
+    let wwan_sig_pct = st
+        .modem
+        .signal
+        .quality_pct
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let wwan_rsrp = st
+        .modem
+        .signal
+        .rsrp_dbm
+        .map(|v| format!("{v:.1}"))
+        .unwrap_or_else(|| "null".to_string());
+    let wwan_sinr = st
+        .modem
+        .signal
+        .sinr_db
+        .map(|v| format!("{v:.1}"))
+        .unwrap_or_else(|| "null".to_string());
 
     format!(
-        "{{\"active\":{active},\"mode\":\"{}\",\"switches\":{},\"wwan_heals\":{},\"cellular_tier\":\"{}\",\"uptime_s\":{},\"dry_run\":{},\"roaming\":{},\"reason\":\"{}\",\"wifi\":{{\"connection\":{wifi_conn},\"metric\":{wifi_metric},\"probe\":{wifi_json}}},\"wwan\":{{\"connection\":{wwan_conn},\"tech\":{wwan_tech},\"tier\":\"{}\",\"metric\":{wwan_metric},\"probe\":{wwan_json}}}}}\n",
+        "{{\"active\":{active},\"mode\":\"{}\",\"switches\":{},\"wwan_heals\":{},\"cellular_tier\":\"{}\",\"uptime_s\":{},\"dry_run\":{},\"roaming\":{},\"reason\":\"{}\",\"wifi\":{{\"connection\":{wifi_conn},\"metric\":{wifi_metric},\"probe\":{wifi_json}}},\"wwan\":{{\"connection\":{wwan_conn},\"tech\":{wwan_tech},\"tier\":\"{}\",\"signal_pct\":{wwan_sig_pct},\"rsrp_dbm\":{wwan_rsrp},\"sinr_db\":{wwan_sinr},\"metric\":{wwan_metric},\"probe\":{wwan_json}}}}}\n",
         st.sm.mode.as_str(),
         st.sm.switch_count,
         st.sm.wwan_heal_count,

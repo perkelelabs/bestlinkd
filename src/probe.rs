@@ -27,8 +27,12 @@ const DNS_QNAME: &str = "cp.cloudflare.com";
 
 static DNS_TXID_SEQ: AtomicU16 = AtomicU16::new(0x4201);
 
-/// Permanent anycast IP for Cloudflare's HTTP 204 endpoint (`cp.cloudflare.com`).
-const HTTP_204_IP: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+/// Permanent anycast IPs for Cloudflare's HTTP 204 endpoint (`cp.cloudflare.com`).
+/// Falls back to the secondary IP only if the primary fails, preventing single-IP false failovers.
+const HTTP_204_IPS: [Ipv4Addr; 2] = [
+    Ipv4Addr::new(1, 1, 1, 1),
+    Ipv4Addr::new(1, 0, 0, 1),
+];
 const HTTP_204_PORT: u16 = 80;
 const HTTP_204_REQUEST: &[u8] =
     b"GET /generate_204 HTTP/1.1\r\nHost: cp.cloudflare.com\r\nUser-Agent: bestlinkd/0.1\r\nConnection: close\r\n\r\n";
@@ -78,10 +82,8 @@ pub fn probe_interface(ifname: &str, cfg: &ProbeConfig, read_rssi: bool) -> io::
 
     let http = if !cfg.check_http {
         HttpStatus::Skipped
-    } else if rtts.is_empty() {
-        // Still attempt HTTP 204 in case ICMP is blocked by a firewall on a working Wi-Fi.
-        check_http_204(ifname, cfg.http_timeout)
     } else {
+        // Attempt HTTP 204 even when ICMP gets 100% loss in case a firewall blocks ICMP.
         check_http_204(ifname, cfg.http_timeout)
     };
 
@@ -279,15 +281,19 @@ fn run_icmp_burst(ifname: &str, cfg: &ProbeConfig) -> io::Result<(f64, Vec<f64>)
 }
 
 /// Raw TCP HTTP 204 check bound directly to `ifname` via `SO_BINDTODEVICE`.
-/// Uses anycast IP 1.1.1.1:80 (`Host: cp.cloudflare.com`), so DNS issues cannot hang it.
+/// Uses anycast IPs `1.1.1.1:80` and `1.0.0.1:80` (`Host: cp.cloudflare.com`), so DNS issues
+/// cannot hang it and a transient single-IP blip does not trigger a false hard-down.
 pub fn check_http_204(ifname: &str, timeout: Duration) -> HttpStatus {
-    match check_http_204_inner(ifname, timeout) {
-        Ok(status) => status,
-        Err(_) => HttpStatus::Failed,
+    for &ip in &HTTP_204_IPS {
+        if let Ok(status) = check_http_204_inner(ifname, ip, timeout)
+            && status != HttpStatus::Failed {
+                return status;
+            }
     }
+    HttpStatus::Failed
 }
 
-fn check_http_204_inner(ifname: &str, timeout: Duration) -> io::Result<HttpStatus> {
+fn check_http_204_inner(ifname: &str, ip: Ipv4Addr, timeout: Duration) -> io::Result<HttpStatus> {
     let raw_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 0) };
     if raw_fd < 0 {
         return Err(io::Error::last_os_error());
@@ -295,7 +301,7 @@ fn check_http_204_inner(ifname: &str, timeout: Duration) -> io::Result<HttpStatu
     let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
     bind_socket_to_device(fd.as_raw_fd(), ifname)?;
 
-    let addr = SocketAddrV4::new(HTTP_204_IP, HTTP_204_PORT);
+    let addr = SocketAddrV4::new(ip, HTTP_204_PORT);
     let sa = libc::sockaddr_in {
         sin_family: libc::AF_INET as libc::sa_family_t,
         sin_port: addr.port().to_be(),
@@ -533,11 +539,10 @@ pub fn classify_dns_status(received: usize, sent: usize) -> DnsStatus {
 
 /// Best-effort Wi-Fi RSSI in dBm. Tries `/proc/net/wireless` first, then `iw dev <if> link`.
 pub fn read_wifi_rssi_dbm(ifname: &str) -> Option<i32> {
-    if let Ok(content) = std::fs::read_to_string("/proc/net/wireless") {
-        if let Some(rssi) = parse_proc_net_wireless(&content, ifname) {
+    if let Ok(content) = std::fs::read_to_string("/proc/net/wireless")
+        && let Some(rssi) = parse_proc_net_wireless(&content, ifname) {
             return Some(rssi);
         }
-    }
     let out = std::process::Command::new("iw")
         .args(["dev", ifname, "link"])
         .output()

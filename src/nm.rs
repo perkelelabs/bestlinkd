@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io;
 use std::process::Command;
 
-use crate::state::CellularTier;
+use crate::state::{CellularSignal, CellularTier};
 
 /// Discovered NetworkManager uplink device (Wi-Fi or WWAN).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,10 +27,12 @@ pub struct UplinkSnapshot {
 }
 
 /// ModemManager cellular status summary.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModemInfo {
     pub roaming: bool,
     pub access_tech: Option<String>,
+    pub current_tier: Option<CellularTier>,
+    pub signal: CellularSignal,
 }
 
 /// Query NetworkManager for currently connected Wi-Fi and WWAN devices and enrich
@@ -139,15 +141,46 @@ pub fn reconnect_wwan_connection(connection_name: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Best-effort query of cellular roaming state and active radio technology via `mmcli`.
-pub fn query_modem_info() -> ModemInfo {
+/// Best-effort query of cellular roaming state, active radio technology, current modes,
+/// and extended RSRP/SINR signal metrics via `mmcli`.
+pub fn query_modem_info(enable_signal_polling: bool) -> ModemInfo {
     let Ok(out) = Command::new("mmcli").args(["-m", "any", "-K"]).output() else {
         return ModemInfo::default();
     };
     if !out.status.success() {
         return ModemInfo::default();
     }
-    parse_mmcli_info(&String::from_utf8_lossy(&out.stdout))
+    let mut info = parse_mmcli_info(&String::from_utf8_lossy(&out.stdout));
+
+    if let Ok(sig_out) = Command::new("mmcli")
+        .args(["-m", "any", "--signal-get", "-K"])
+        .output()
+        && sig_out.status.success()
+    {
+        let (refresh_rate, rsrp, sinr) = parse_mmcli_signal(
+            &String::from_utf8_lossy(&sig_out.stdout),
+            info.access_tech.as_deref(),
+        );
+        info.signal.rsrp_dbm = rsrp;
+        info.signal.sinr_db = sinr;
+
+        // Enable lightweight passive signal polling (15s) in ModemManager once so
+        // RSRP/SINR populate automatically without waking data bearers.
+        if enable_signal_polling && refresh_rate == Some(0) && rsrp.is_none() {
+            let _ = Command::new("mmcli")
+                .args(["-m", "any", "--signal-setup=15"])
+                .output();
+        }
+    }
+
+    info
+}
+
+/// Disable ModemManager periodic signal polling on clean daemon shutdown.
+pub fn disable_modem_signal_polling() {
+    let _ = Command::new("mmcli")
+        .args(["-m", "any", "--signal-setup=0"])
+        .output();
 }
 
 /// Read live IPv4 default route metrics per interface from `/proc/net/route`.
@@ -171,8 +204,8 @@ pub fn parse_proc_net_route_metrics(content: &str) -> HashMap<String, u32> {
         let mask = cols[7];
 
         // RTF_UP = 0x1
-        if dest == "00000000" && mask == "00000000" && (flags & 0x1) != 0 {
-            if let Some(m) = metric {
+        if dest == "00000000" && mask == "00000000" && (flags & 0x1) != 0
+            && let Some(m) = metric {
                 map.entry(iface.to_string())
                     .and_modify(|cur: &mut u32| {
                         if m < *cur {
@@ -181,7 +214,6 @@ pub fn parse_proc_net_route_metrics(content: &str) -> HashMap<String, u32> {
                     })
                     .or_insert(m);
             }
-        }
     }
     map
 }
@@ -241,7 +273,7 @@ pub fn parse_nmcli_device_show(
     snap
 }
 
-/// Pure parser for `mmcli -m any -K` roaming and access technology fields.
+/// Pure parser for `mmcli -m any -K` roaming, access technology, signal quality, and current modes.
 pub fn parse_mmcli_info(output: &str) -> ModemInfo {
     let mut info = ModemInfo::default();
     let mut techs: Vec<String> = Vec::new();
@@ -255,8 +287,17 @@ pub fn parse_mmcli_info(output: &str) -> ModemInfo {
         let val = val.trim();
         if key == "modem.3gpp.registration-state" || key == "modem.3gpp.registration" {
             info.roaming = val.eq_ignore_ascii_case("roaming");
-        } else if key.starts_with("modem.generic.access-technologies.value[") && !val.is_empty() && val != "--" {
+        } else if key.starts_with("modem.generic.access-technologies.value[")
+            && !val.is_empty()
+            && val != "--"
+        {
             techs.push(val.to_string());
+        } else if key == "modem.generic.signal-quality.value" {
+            if let Ok(pct) = val.parse::<u8>() {
+                info.signal.quality_pct = Some(pct.min(100));
+            }
+        } else if key == "modem.generic.current-modes" {
+            info.current_tier = parse_current_modes(val);
         }
     }
 
@@ -264,6 +305,105 @@ pub fn parse_mmcli_info(output: &str) -> ModemInfo {
         info.access_tech = Some(techs.join("+"));
     }
     info
+}
+
+/// Pure parser for `modem.generic.current-modes` (e.g. `allowed: 3g, 4g, 5g; preferred: 5g`).
+pub fn parse_current_modes(val: &str) -> Option<CellularTier> {
+    let lower = val.to_ascii_lowercase();
+    let (allowed_part, pref_part) = lower.split_once(';').unwrap_or((&lower, ""));
+    let allowed = allowed_part
+        .trim()
+        .strip_prefix("allowed:")
+        .unwrap_or(allowed_part);
+    let pref = pref_part
+        .trim()
+        .strip_prefix("preferred:")
+        .unwrap_or(pref_part)
+        .trim();
+
+    let has_4g = allowed.contains("4g");
+    let has_5g = allowed.contains("5g");
+
+    if has_5g && pref == "4g" {
+        Some(CellularTier::Prefer4g)
+    } else if has_5g {
+        Some(CellularTier::Auto5g)
+    } else if has_4g {
+        Some(CellularTier::Only4g)
+    } else {
+        None
+    }
+}
+
+/// Pure parser for `mmcli -m any --signal-get -K`.
+/// Returns `(refresh_rate_secs, rsrp_dbm, sinr_db)` while filtering Qualcomm/MBIM sentinel values
+/// such as `-156.0 dBm` / `-23.0 dB` reported for inactive RATs.
+pub fn parse_mmcli_signal(
+    output: &str,
+    access_tech: Option<&str>,
+) -> (Option<u32>, Option<f64>, Option<f64>) {
+    let mut refresh_rate: Option<u32> = None;
+    let mut nr_rsrp: Option<f64> = None;
+    let mut nr_snr: Option<f64> = None;
+    let mut lte_rsrp: Option<f64> = None;
+    let mut lte_snr: Option<f64> = None;
+
+    let valid_rsrp = |v: f64| v > -150.0 && v < 0.0;
+
+    for line in output.lines() {
+        let line = line.trim();
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if val.is_empty() || val == "--" {
+            continue;
+        }
+        match key {
+            "modem.signal.refresh.rate" => {
+                refresh_rate = val.parse::<u32>().ok();
+            }
+            "modem.signal.5g.rsrp" => {
+                if let Ok(v) = val.parse::<f64>()
+                    && valid_rsrp(v) {
+                        nr_rsrp = Some(v);
+                    }
+            }
+            "modem.signal.5g.snr" => {
+                nr_snr = val.parse::<f64>().ok();
+            }
+            "modem.signal.lte.rsrp" => {
+                if let Ok(v) = val.parse::<f64>()
+                    && valid_rsrp(v) {
+                        lte_rsrp = Some(v);
+                    }
+            }
+            "modem.signal.lte.snr" => {
+                lte_snr = val.parse::<f64>().ok();
+            }
+            _ => {}
+        }
+    }
+
+    // Discard SNR when its corresponding RAT has no valid RSRP (avoids sentinel -23.0 dB).
+    if nr_rsrp.is_none() {
+        nr_snr = None;
+    }
+    if lte_rsrp.is_none() {
+        lte_snr = None;
+    }
+
+    let prefer_nr = access_tech.is_some_and(|t| t.contains("5gnr"));
+    let (rsrp, snr) = if prefer_nr && nr_rsrp.is_some() {
+        (nr_rsrp, nr_snr)
+    } else if lte_rsrp.is_some() {
+        (lte_rsrp, lte_snr)
+    } else {
+        (nr_rsrp, nr_snr)
+    };
+
+    (refresh_rate, rsrp, snr)
 }
 
 #[cfg(test)]
@@ -325,10 +465,12 @@ GENERAL.IP-IFACE:wlp0s20f3
     }
 
     #[test]
-    fn parses_mmcli_roaming_and_access_tech() {
+    fn parses_mmcli_roaming_access_tech_signal_and_modes() {
         let home_5g = "\
 modem.generic.access-technologies.length : 1
 modem.generic.access-technologies.value[1] : 5gnr
+modem.generic.signal-quality.value : 34
+modem.generic.current-modes : allowed: 3g, 4g, 5g; preferred: 5g
 modem.3gpp.registration-state : home
 ";
         assert_eq!(
@@ -336,6 +478,12 @@ modem.3gpp.registration-state : home
             ModemInfo {
                 roaming: false,
                 access_tech: Some("5gnr".to_string()),
+                current_tier: Some(CellularTier::Auto5g),
+                signal: CellularSignal {
+                    quality_pct: Some(34),
+                    rsrp_dbm: None,
+                    sinr_db: None,
+                },
             }
         );
 
@@ -343,6 +491,8 @@ modem.3gpp.registration-state : home
 modem.generic.access-technologies.length : 2
 modem.generic.access-technologies.value[1] : lte
 modem.generic.access-technologies.value[2] : 5gnr
+modem.generic.signal-quality.value : 62
+modem.generic.current-modes : allowed: 4g, 5g; preferred: 4g
 modem.3gpp.registration-state : roaming
 ";
         assert_eq!(
@@ -350,7 +500,45 @@ modem.3gpp.registration-state : roaming
             ModemInfo {
                 roaming: true,
                 access_tech: Some("lte+5gnr".to_string()),
+                current_tier: Some(CellularTier::Prefer4g),
+                signal: CellularSignal {
+                    quality_pct: Some(62),
+                    rsrp_dbm: None,
+                    sinr_db: None,
+                },
             }
+        );
+
+        assert_eq!(
+            parse_current_modes("allowed: 4g; preferred: none"),
+            Some(CellularTier::Only4g)
+        );
+    }
+
+    #[test]
+    fn parses_mmcli_signal_filters_sentinel_values() {
+        let sa_sample = "\
+modem.signal.refresh.rate         : 15
+modem.signal.lte.rsrp             : -156.00
+modem.signal.lte.snr              : -23.00
+modem.signal.5g.rsrp              : -101.00
+modem.signal.5g.snr               : 3.50
+";
+        assert_eq!(
+            parse_mmcli_signal(sa_sample, Some("5gnr")),
+            (Some(15), Some(-101.0), Some(3.5))
+        );
+
+        let lte_sample = "\
+modem.signal.refresh.rate         : 15
+modem.signal.lte.rsrp             : -86.00
+modem.signal.lte.snr              : 14.00
+modem.signal.5g.rsrp              : --
+modem.signal.5g.snr               : --
+";
+        assert_eq!(
+            parse_mmcli_signal(lte_sample, Some("lte")),
+            (Some(15), Some(-86.0), Some(14.0))
         );
     }
 }
