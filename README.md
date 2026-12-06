@@ -18,7 +18,7 @@ When both Wi-Fi and 5G/LTE WWAN are connected at the same time on a Linux laptop
 - **Zero idle overhead on Wi-Fi-only:** Sends zero probes when only Wi-Fi is connected; gently monitors WWAN every 8 s when cellular-only so it still self-heals on the road.
 - **Roaming aware:** Checks `mmcli` registration status (`home` vs. `roaming`) and prefers Wi-Fi more strongly when roaming.
 - **Unprivileged:** Runs as a `systemd --user` service using only Rust `std` + `libc = "0.2"`.
-- **GNOME Shell top bar extension:** Optional `bestlinkd@matti.github.io` extension (GNOME Shell 46-51) communicating asynchronously over the Unix control socket with live latency display and `Auto / Prefer Wi-Fi / Prefer 5G` menu.
+- **GNOME Shell top bar extension:** Optional `bestlinkd@perkelelabs.com` extension (GNOME Shell 46-51) communicating asynchronously over the Unix control socket with live latency display and `Auto / Prefer Wi-Fi / Prefer 5G` menu.
 
 ## Requirements
 
@@ -54,7 +54,7 @@ podman run --rm --security-opt label=disable \
 rm -f ./bestlinkd
 ```
 
-On Wayland, log out and back in once after first installing the GNOME Shell extension so GNOME Shell discovers `bestlinkd@matti.github.io`.
+On Wayland, log out and back in once after first installing the GNOME Shell extension so GNOME Shell discovers `bestlinkd@perkelelabs.com`.
 
 ## Architecture
 
@@ -62,7 +62,7 @@ On Wayland, log out and back in once after first installing the GNOME Shell exte
 - `src/probe.rs`: Unprivileged `SOCK_DGRAM` `IPPROTO_ICMP` burst prober and raw TCP HTTP 204 checker bound via `SO_BINDTODEVICE`, plus `/proc/net/wireless` and `iw` RSSI parsers.
 - `src/nm.rs`: NetworkManager device discovery, `/proc/net/route` live metric reader, `mmcli` roaming check, and runtime Wi-Fi steering via `nmcli device modify`.
 - `src/main.rs`: Daemon loop, Unix domain socket IPC (`$XDG_RUNTIME_DIR/bestlinkd.sock`), and CLI commands.
-- `gnome-extension/bestlinkd@matti.github.io/`: Async `Gio.SocketClient` GNOME Shell indicator.
+- `gnome-extension/bestlinkd@perkelelabs.com/`: Async `Gio.SocketClient` GNOME Shell indicator.
 
 ## License
 

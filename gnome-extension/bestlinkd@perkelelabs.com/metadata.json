@@ -1,5 +1,5 @@
 {
-  "uuid": "bestlinkd@matti.github.io",
+  "uuid": "bestlinkd@perkelelabs.com",
   "name": "bestlinkd",
   "description": "Top bar indicator and mode switcher for the bestlinkd Wi-Fi / 5G uplink steering daemon.",
   "shell-version": [
@@ -10,6 +10,6 @@
     "50",
     "51"
   ],
-  "url": "https://github.com/matti/bestlinkd",
+  "url": "https://github.com/perkelelabs/bestlinkd",
   "version-name": "0.1.0"
 }

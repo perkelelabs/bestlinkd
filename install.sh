@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 BIN_SRC="${1:-$ROOT/target/release/bestlinkd}"
 UNIT_DIR="$HOME/.config/systemd/user"
-EXT_UUID="bestlinkd@matti.github.io"
+EXT_UUID="bestlinkd@perkelelabs.com"
 EXT_SRC="$ROOT/gnome-extension/$EXT_UUID"
 EXT_DST="$HOME/.local/share/gnome-shell/extensions/$EXT_UUID"
 
