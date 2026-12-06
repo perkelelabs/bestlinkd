@@ -465,6 +465,10 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 decision.target_link.map(Link::as_str).unwrap_or("none"),
                 decision.reason
             );
+            if decision.target_link == Some(Link::Wwan) {
+                // Immediately refresh cellular signal metrics when taking WWAN active.
+                last_modem_check = Instant::now() - Duration::from_secs(60);
+            }
         }
 
         if let Some((wifi_nm_dev, metric, dns_prio)) = desired_steering {

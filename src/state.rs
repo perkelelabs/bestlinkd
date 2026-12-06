@@ -99,6 +99,12 @@ pub struct CellularSignal {
 }
 
 impl CellularSignal {
+    /// Returns true when the radio is near/below the noise floor (e.g. polluted 2100 MHz `n1` DSS),
+    /// justifying a low-disruption escape from `5g-auto` to `5g-no-n1` even when idle ICMP looks ok.
+    pub fn is_severely_noisy(&self, max_sinr_db: f64) -> bool {
+        self.sinr_db.is_some_and(|sinr| sinr <= max_sinr_db)
+    }
+
     /// Returns true when the radio is in weak/noisy edge-of-cell conditions.
     pub fn is_weak(&self) -> bool {
         if let Some(sinr) = self.sinr_db
@@ -360,6 +366,9 @@ pub struct Config {
     pub wwan_weak_signal_rtt_ms: f64,
     /// Elevated jitter (ms) that triggers a 5G -> 4G step-down when cellular signal is weak/noisy.
     pub wwan_weak_signal_jitter_ms: f64,
+    /// SINR threshold (dB) at or below which `5g-auto` escapes polluted `n1` DSS to `5g-no-n1`
+    /// even when idle ICMP RTT still looks normal.
+    pub wwan_n1_escape_sinr_db: f64,
     /// Consecutive bad WWAN rounds before escalating to the next cellular tier.
     pub wwan_heal_consecutive: u32,
     /// Cooldown (ms) after a cellular mode switch / bearer reconnect to let the modem settle.
@@ -396,6 +405,7 @@ impl Default for Config {
             wwan_heal_jitter_ms: 60.0,
             wwan_weak_signal_rtt_ms: 80.0,
             wwan_weak_signal_jitter_ms: 25.0,
+            wwan_n1_escape_sinr_db: 3.5,
             wwan_heal_consecutive: 3,
             wwan_settle_ms: 20_000,
             wwan_cycle_backoff_ms: 60_000,
@@ -966,7 +976,15 @@ impl StateMachine {
             CellularTier::Auto5g | CellularTier::NoN15g
         ) && wwan.warrants_weak_5g_stepdown(&self.cfg, &self.wwan_signal);
 
-        if !wwan.warrants_wwan_heal(&self.cfg) && !weak_5g_degraded {
+        // On `5g-auto`, persistent noise-floor SINR (e.g. congested 20 MHz `n1` DSS) justifies
+        // trying `5g-no-n1` (`n78`/`n28`) even when idle ICMP RTT looks fine. Once on `5g-no-n1`,
+        // do NOT drop to 4G on SINR alone as long as latency/jitter/loss are healthy.
+        let noisy_n1_escape = self.cellular_tier == CellularTier::Auto5g
+            && self
+                .wwan_signal
+                .is_severely_noisy(self.cfg.wwan_n1_escape_sinr_db);
+
+        if !wwan.warrants_wwan_heal(&self.cfg) && !weak_5g_degraded && !noisy_n1_escape {
             // WWAN is healthy on this tier!
             self.wwan_heal_streak = 0;
             self.reconnected_at_only4g = false;
@@ -1014,8 +1032,13 @@ impl StateMachine {
                 self.cellular_tier = CellularTier::NoN15g;
                 self.wwan_tier_entered_ms = now_ms;
                 self.reconnected_at_only4g = false;
+                let sig_note = self
+                    .wwan_signal
+                    .sinr_db
+                    .map(|s| format!(", sinr={s:.1}dB"))
+                    .unwrap_or_default();
                 self.last_reason = format!(
-                    "wwan healing: 5g-auto -> 5g-no-n1 ({})",
+                    "wwan healing: 5g-auto -> 5g-no-n1 ({}{sig_note})",
                     summarize_probe(wwan)
                 );
                 WwanAction::SetTier(CellularTier::NoN15g)
@@ -1762,18 +1785,54 @@ mod tests {
     }
 
     #[test]
-    fn weak_5g_signal_steps_down_only_when_latency_or_jitter_is_elevated() {
+    fn noisy_auto5g_escapes_n1_even_with_low_icmp_rtt_but_no_n1_stays_put_when_fast() {
         let mut sm = StateMachine::new(Config::default());
+        sm.update_wwan_signal(CellularSignal {
+            quality_pct: Some(18),
+            rsrp_dbm: Some(-101.0),
+            sinr_db: Some(1.5),
+        });
+
+        // 3 rounds on `5g-auto` with 1.5 dB SINR -> automatically escapes to `5g-no-n1`
+        // even though idle ICMP RTT is only 19 ms.
+        sm.step(TickInput { now_ms: 1_000, avail: wwan_only(), wifi: None, wwan: Some(good_wwan(19.0)) });
+        sm.step(TickInput { now_ms: 9_000, avail: wwan_only(), wifi: None, wwan: Some(good_wwan(19.0)) });
+        let d = sm.step(TickInput { now_ms: 17_000, avail: wwan_only(), wifi: None, wwan: Some(good_wwan(19.0)) });
+        assert_eq!(d.wwan_action, WwanAction::SetTier(CellularTier::NoN15g));
+        assert_eq!(sm.cellular_tier, CellularTier::NoN15g);
+
+        // Once on `5g-no-n1` (`n78`/`n28`), even low SINR (0.5 dB) must NOT drop to 4G
+        // as long as RTT/jitter/loss are clean!
+        sm.update_wwan_signal(CellularSignal {
+            quality_pct: Some(10),
+            rsrp_dbm: Some(-108.0),
+            sinr_db: Some(0.5),
+        });
+        for i in 0..5 {
+            let d2 = sm.step(TickInput {
+                now_ms: 45_000 + i * 8_000,
+                avail: wwan_only(),
+                wifi: None,
+                wwan: Some(good_wwan(13.0)),
+            });
+            assert_eq!(d2.wwan_action, WwanAction::None);
+        }
+    }
+
+    #[test]
+    fn weak_5g_signal_on_no_n1_steps_down_to_4g_only_when_latency_or_jitter_is_elevated() {
+        let mut sm = StateMachine::new(Config::default());
+        sm.set_cellular_tier(CellularTier::NoN15g, 1_000);
         sm.update_wwan_signal(CellularSignal {
             quality_pct: Some(14),
             rsrp_dbm: Some(-102.0),
             sinr_db: Some(2.5),
         });
 
-        // Fast 5G (15ms, 4ms jitter) despite weak signal must NOT disruptively switch.
+        // Fast 5G on n78/n28 (15ms, 3ms jitter) despite weak indoor signal must NOT drop to 4G.
         for i in 0..5 {
             let d = sm.step(TickInput {
-                now_ms: 1_000 + i * 4_000,
+                now_ms: 25_000 + i * 4_000,
                 avail: wwan_only(),
                 wifi: None,
                 wwan: Some(good_wwan(15.0)),
@@ -1781,7 +1840,7 @@ mod tests {
             assert_eq!(d.wwan_action, WwanAction::None);
         }
 
-        // Weak 5G with elevated latency/jitter (e.g. polluted indoor n1 DSS) steps to 5g-no-n1 first!
+        // Weak 5G on 5g-no-n1 with elevated latency/jitter steps down to 4g-pref.
         let sluggish_edge_5g = ProbeResult {
             loss_pct: 0.0,
             median_rtt_ms: Some(95.0),
@@ -1790,10 +1849,10 @@ mod tests {
             dns: DnsStatus::Ok,
             rssi_dbm: None,
         };
-        sm.step(TickInput { now_ms: 25_000, avail: wwan_only(), wifi: None, wwan: Some(sluggish_edge_5g.clone()) });
-        sm.step(TickInput { now_ms: 29_000, avail: wwan_only(), wifi: None, wwan: Some(sluggish_edge_5g.clone()) });
-        let d = sm.step(TickInput { now_ms: 33_000, avail: wwan_only(), wifi: None, wwan: Some(sluggish_edge_5g) });
-        assert_eq!(d.wwan_action, WwanAction::SetTier(CellularTier::NoN15g));
+        sm.step(TickInput { now_ms: 50_000, avail: wwan_only(), wifi: None, wwan: Some(sluggish_edge_5g.clone()) });
+        sm.step(TickInput { now_ms: 54_000, avail: wwan_only(), wifi: None, wwan: Some(sluggish_edge_5g.clone()) });
+        let d = sm.step(TickInput { now_ms: 58_000, avail: wwan_only(), wifi: None, wwan: Some(sluggish_edge_5g) });
+        assert_eq!(d.wwan_action, WwanAction::SetTier(CellularTier::Prefer4g));
     }
 
     #[test]
