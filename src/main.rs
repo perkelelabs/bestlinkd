@@ -435,22 +435,17 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             guard.uplinks = uplinks.clone();
 
             let steering = match (dec.target_link, &uplinks.wifi, &uplinks.wwan) {
-                (Some(target), Some(wifi_dev), Some(wwan_dev)) => {
-                    let wwan_metric = wwan_dev.route_metric.unwrap_or(700);
-                    let (metric, dns_prio) = StateMachine::compute_wifi_steering(target, wwan_metric);
-                    let satisfied = StateMachine::steering_already_satisfied(
-                        target,
+                (Some(target), Some(wifi_dev), Some(wwan_dev))
+                    if wifi_dev.route_metric.is_some() && wwan_dev.route_metric.is_some() =>
+                {
+                    StateMachine::compute_desired_wifi_steering(
+                        Some(target),
                         wifi_dev.route_metric,
-                        wwan_metric,
-                    );
-                    let needs_apply = dec.switched
-                        || !satisfied
-                        || guard.applied_wifi_dns != Some(dns_prio);
-                    if needs_apply {
-                        Some((wifi_dev.nm_device.clone(), metric, dns_prio))
-                    } else {
-                        None
-                    }
+                        wwan_dev.route_metric,
+                        dec.switched,
+                        guard.applied_wifi_dns,
+                    )
+                    .map(|(metric, dns_prio)| (wifi_dev.nm_device.clone(), metric, dns_prio))
                 }
                 _ => {
                     guard.applied_wifi_metric = None;

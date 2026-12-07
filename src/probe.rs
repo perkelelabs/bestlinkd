@@ -77,6 +77,9 @@ impl Default for ProbeConfig {
 /// unprivileged ICMP echo sockets (`SOCK_DGRAM`, `IPPROTO_ICMP`), a raw TCP
 /// HTTP 204 check, and fresh-source-port UDP DNS queries, all bound via `SO_BINDTODEVICE`.
 pub fn probe_interface(ifname: &str, cfg: &ProbeConfig, read_rssi: bool) -> io::Result<ProbeResult> {
+    let counters_before = read_iface_byte_counters(ifname);
+    let probe_start = Instant::now();
+
     let (loss_pct, rtts) = run_icmp_burst(ifname, cfg)?;
     let (median_rtt_ms, jitter_ms) = compute_rtt_stats(&rtts);
 
@@ -99,6 +102,17 @@ pub fn probe_interface(ifname: &str, cfg: &ProbeConfig, read_rssi: bool) -> io::
         None
     };
 
+    let (rx_bytes_per_sec, tx_bytes_per_sec) = match (counters_before, read_iface_byte_counters(ifname)) {
+        (Some(before), Some(after)) => {
+            let elapsed_ms = probe_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            match compute_throughput_bytes_per_sec(before, after, elapsed_ms) {
+                Some((rx, tx)) => (Some(rx), Some(tx)),
+                None => (None, None),
+            }
+        }
+        _ => (None, None),
+    };
+
     Ok(ProbeResult {
         loss_pct,
         median_rtt_ms,
@@ -106,6 +120,8 @@ pub fn probe_interface(ifname: &str, cfg: &ProbeConfig, read_rssi: bool) -> io::
         http,
         dns,
         rssi_dbm,
+        rx_bytes_per_sec,
+        tx_bytes_per_sec,
     })
 }
 
@@ -537,6 +553,35 @@ pub fn classify_dns_status(received: usize, sent: usize) -> DnsStatus {
     }
 }
 
+/// Read `(rx_bytes, tx_bytes)` counters for a Linux network interface from sysfs.
+pub fn read_iface_byte_counters(ifname: &str) -> Option<(u64, u64)> {
+    let rx_s = std::fs::read_to_string(format!("/sys/class/net/{ifname}/statistics/rx_bytes")).ok()?;
+    let tx_s = std::fs::read_to_string(format!("/sys/class/net/{ifname}/statistics/tx_bytes")).ok()?;
+    Some((parse_u64_counter(&rx_s)?, parse_u64_counter(&tx_s)?))
+}
+
+/// Pure parser for a single sysfs integer counter file.
+pub fn parse_u64_counter(content: &str) -> Option<u64> {
+    content.trim().parse::<u64>().ok()
+}
+
+/// Pure throughput calculator returning `(rx_bytes_per_sec, tx_bytes_per_sec)`.
+/// Returns `None` if `elapsed_ms == 0` or if either counter moved backwards (interface reset).
+pub fn compute_throughput_bytes_per_sec(
+    before: (u64, u64),
+    after: (u64, u64),
+    elapsed_ms: u64,
+) -> Option<(u64, u64)> {
+    if elapsed_ms == 0 {
+        return None;
+    }
+    let drx = after.0.checked_sub(before.0)?;
+    let dtx = after.1.checked_sub(before.1)?;
+    let rx = ((drx as u128) * 1000 / (elapsed_ms as u128)).min(u64::MAX as u128) as u64;
+    let tx = ((dtx as u128) * 1000 / (elapsed_ms as u128)).min(u64::MAX as u128) as u64;
+    Some((rx, tx))
+}
+
 /// Best-effort Wi-Fi RSSI in dBm. Tries `/proc/net/wireless` first, then `iw dev <if> link`.
 pub fn read_wifi_rssi_dbm(ifname: &str) -> Option<i32> {
     if let Ok(content) = std::fs::read_to_string("/proc/net/wireless")
@@ -672,5 +717,20 @@ mod tests {
         assert_eq!(classify_dns_status(2, 2), DnsStatus::Ok);
         assert_eq!(classify_dns_status(1, 2), DnsStatus::Degraded);
         assert_eq!(classify_dns_status(0, 2), DnsStatus::Failed);
+    }
+
+    #[test]
+    fn parses_counters_and_computes_throughput() {
+        assert_eq!(parse_u64_counter("12345678\n"), Some(12_345_678));
+        assert_eq!(parse_u64_counter("not-a-number"), None);
+
+        // 5 MB RX + 200 KB TX in 500 ms -> 10 MB/s RX, 400 KB/s TX
+        assert_eq!(
+            compute_throughput_bytes_per_sec((1_000, 500), (5_001_000, 200_500), 500),
+            Some((10_000_000, 400_000))
+        );
+        assert_eq!(compute_throughput_bytes_per_sec((100, 100), (200, 200), 0), None);
+        // Counter reset / wrap backwards returns None
+        assert_eq!(compute_throughput_bytes_per_sec((500, 100), (100, 200), 1000), None);
     }
 }

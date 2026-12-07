@@ -198,9 +198,23 @@ pub struct ProbeResult {
     pub dns: DnsStatus,
     /// Optional Wi-Fi RSSI in dBm (e.g. -55).
     pub rssi_dbm: Option<i32>,
+    /// Observed receive throughput in bytes/sec during this probe round.
+    pub rx_bytes_per_sec: Option<u64>,
+    /// Observed transmit throughput in bytes/sec during this probe round.
+    pub tx_bytes_per_sec: Option<u64>,
 }
 
 impl ProbeResult {
+    /// Returns true if the interface is actively transferring real user traffic (e.g. a large
+    /// download, speedtest, or acknowledged upload). Dead-link TX retries with near-zero RX are
+    /// intentionally excluded so genuinely hung bearers still trigger self-healing.
+    pub fn is_traffic_busy(&self, cfg: &Config) -> bool {
+        let rx = self.rx_bytes_per_sec.unwrap_or(0);
+        let tx = self.tx_bytes_per_sec.unwrap_or(0);
+        rx >= cfg.wwan_busy_rx_bytes_per_sec
+            || (tx >= cfg.wwan_busy_tx_bytes_per_sec && rx >= cfg.wwan_busy_ack_rx_bytes_per_sec)
+    }
+
     /// Returns true if the link is completely unusable (100% loss, captive portal, or HTTP failed).
     pub fn is_hard_down(&self) -> bool {
         self.loss_pct >= 99.9
@@ -379,6 +393,14 @@ pub struct Config {
     pub wwan_restore_5g_ms: u64,
     /// Time (ms) after dropping off 5G before silently restoring 5G in the background on healthy Wi-Fi.
     pub wwan_bg_restore_delay_ms: u64,
+    /// Receive throughput (bytes/sec) at or above which WWAN is considered actively carrying
+    /// download traffic, suppressing disruptive cellular self-healing during saturation.
+    pub wwan_busy_rx_bytes_per_sec: u64,
+    /// Transmit throughput (bytes/sec) at or above which WWAN is considered actively uploading
+    /// (when paired with at least `wwan_busy_ack_rx_bytes_per_sec` of return traffic).
+    pub wwan_busy_tx_bytes_per_sec: u64,
+    /// Minimum receive throughput (bytes/sec) accompanying heavy TX to prove far-end ACKs.
+    pub wwan_busy_ack_rx_bytes_per_sec: u64,
 }
 
 impl Default for Config {
@@ -411,6 +433,9 @@ impl Default for Config {
             wwan_cycle_backoff_ms: 60_000,
             wwan_restore_5g_ms: 900_000,
             wwan_bg_restore_delay_ms: 60_000,
+            wwan_busy_rx_bytes_per_sec: 500_000,
+            wwan_busy_tx_bytes_per_sec: 500_000,
+            wwan_busy_ack_rx_bytes_per_sec: 16_000,
         }
     }
 }
@@ -587,6 +612,28 @@ impl StateMachine {
         }
     }
 
+    /// Decide whether Wi-Fi runtime steering should be applied via NetworkManager.
+    ///
+    /// Returns `None` unless BOTH Wi-Fi and WWAN have live IPv4 default routes (`route_metric`),
+    /// preventing repeated `nmcli device modify` calls when Wi-Fi is in Hotspot (`shared`) or
+    /// LAN-only mode without a default route.
+    pub fn compute_desired_wifi_steering(
+        target: Option<Link>,
+        wifi_metric: Option<u32>,
+        wwan_metric: Option<u32>,
+        switched: bool,
+        applied_wifi_dns: Option<i32>,
+    ) -> Option<(u32, i32)> {
+        let (target, wifi_m, wwan_m) = (target?, wifi_metric?, wwan_metric?);
+        let (metric, dns_prio) = Self::compute_wifi_steering(target, wwan_m);
+        let satisfied = Self::steering_already_satisfied(target, Some(wifi_m), wwan_m);
+        if switched || !satisfied || applied_wifi_dns != Some(dns_prio) {
+            Some((metric, dns_prio))
+        } else {
+            None
+        }
+    }
+
     /// Determine what should be probed right now given current link availability,
     /// before calling `step()`.
     pub fn probe_plan(&self, avail: LinkAvailability) -> ProbePlan {
@@ -652,11 +699,19 @@ impl StateMachine {
                 let wwan_action = self.evaluate_wwan_healing(input.now_ms, input.wwan.as_ref(), false);
                 if let Some(ref wwan) = input.wwan
                     && wwan_action == WwanAction::None && !switched {
-                        self.last_reason = format!(
-                            "wwan only [{}] ({})",
-                            self.cellular_tier.as_str(),
-                            summarize_probe(wwan)
-                        );
+                        if wwan.is_traffic_busy(&self.cfg) && wwan.is_degraded(&self.cfg) {
+                            self.last_reason = format!(
+                                "wwan only [{}] (busy {}, healing paused)",
+                                self.cellular_tier.as_str(),
+                                summarize_throughput(wwan)
+                            );
+                        } else {
+                            self.last_reason = format!(
+                                "wwan only [{}] ({})",
+                                self.cellular_tier.as_str(),
+                                summarize_probe(wwan)
+                            );
+                        }
                     }
                 return Decision {
                     target_link: Some(Link::Wwan),
@@ -837,8 +892,9 @@ impl StateMachine {
             };
         };
 
-        // Emergency failback: if WWAN is degraded/down and Wi-Fi is actually better right now!
-        if wwan.is_degraded(&self.cfg) {
+        // Emergency failback: if WWAN is degraded/down (and not simply bufferbloated under active
+        // user traffic) and Wi-Fi is actually better right now!
+        if !wwan.is_traffic_busy(&self.cfg) && wwan.is_degraded(&self.cfg) {
             self.wwan_bad_streak = self.wwan_bad_streak.saturating_add(1);
             let needed = if wwan.is_hard_down() {
                 1
@@ -958,6 +1014,14 @@ impl StateMachine {
         let Some(wwan) = wwan else {
             return WwanAction::None;
         };
+
+        // Never disturb an actively transferring WWAN link (speedtest, download, upload, video call):
+        // bufferbloat timeouts under load are not a dead cell, and changing RF bands/modes mid-transfer
+        // drops active streams and can wedge MHI modems.
+        if wwan.is_traffic_busy(&self.cfg) {
+            self.wwan_heal_streak = 0;
+            return WwanAction::None;
+        }
 
         // Respect settle cooldown after a modem change so the radio has time to re-register.
         if self.has_taken_wwan_action {
@@ -1121,6 +1185,9 @@ impl StateMachine {
     }
 
     fn wifi_is_competitive_with_wwan(&self, wifi: &ProbeResult, wwan: &ProbeResult) -> bool {
+        if wwan.is_traffic_busy(&self.cfg) && wwan.median_rtt_ms.is_none() {
+            return false;
+        }
         if wwan.is_hard_down() {
             return !wifi.is_hard_down();
         }
@@ -1170,6 +1237,12 @@ fn format_healthy(prefix: &str, p: &ProbeResult) -> String {
     format!("{prefix} ({})", summarize_probe(p))
 }
 
+fn summarize_throughput(p: &ProbeResult) -> String {
+    let rx_mbps = (p.rx_bytes_per_sec.unwrap_or(0) as f64) * 8.0 / 1_000_000.0;
+    let tx_mbps = (p.tx_bytes_per_sec.unwrap_or(0) as f64) * 8.0 / 1_000_000.0;
+    format!("rx={rx_mbps:.1}Mbps, tx={tx_mbps:.1}Mbps")
+}
+
 pub fn summarize_probe(p: &ProbeResult) -> String {
     let rtt = match p.median_rtt_ms {
         Some(ms) => format!("{ms:.1}ms"),
@@ -1214,6 +1287,8 @@ mod tests {
             http: HttpStatus::Ok,
             dns: DnsStatus::Ok,
             rssi_dbm: Some(-55),
+            rx_bytes_per_sec: None,
+            tx_bytes_per_sec: None,
         }
     }
 
@@ -1225,6 +1300,8 @@ mod tests {
             http: HttpStatus::Ok,
             dns: DnsStatus::Ok,
             rssi_dbm: None,
+            rx_bytes_per_sec: None,
+            tx_bytes_per_sec: None,
         }
     }
 
@@ -1236,6 +1313,8 @@ mod tests {
             http,
             dns: DnsStatus::Ok,
             rssi_dbm: Some(-70),
+            rx_bytes_per_sec: None,
+            tx_bytes_per_sec: None,
         }
     }
 
@@ -1247,6 +1326,8 @@ mod tests {
             http: HttpStatus::Ok,
             dns: DnsStatus::Ok,
             rssi_dbm: None,
+            rx_bytes_per_sec: None,
+            tx_bytes_per_sec: None,
         }
     }
 
@@ -1314,6 +1395,8 @@ mod tests {
             http: HttpStatus::Ok,
             dns: DnsStatus::Ok,
             rssi_dbm: None,
+            rx_bytes_per_sec: None,
+            tx_bytes_per_sec: None,
         };
         let laggy_wifi = bad_wifi(Some(180.0), 10.0, HttpStatus::Ok);
 
@@ -1335,6 +1418,8 @@ mod tests {
             http: HttpStatus::Failed,
             dns: DnsStatus::Failed,
             rssi_dbm: None,
+            rx_bytes_per_sec: None,
+            tx_bytes_per_sec: None,
         };
         let d = sm.step(TickInput {
             now_ms: 21_000,
@@ -1450,6 +1535,8 @@ mod tests {
             http: HttpStatus::Failed,
             dns: DnsStatus::Failed,
             rssi_dbm: None,
+            rx_bytes_per_sec: None,
+            tx_bytes_per_sec: None,
         };
         let d = sm.step(TickInput {
             now_ms: 10_000,
@@ -1678,6 +1765,8 @@ mod tests {
             http: HttpStatus::Ok,
             dns: DnsStatus::Failed,
             rssi_dbm: Some(-52),
+            rx_bytes_per_sec: None,
+            tx_bytes_per_sec: None,
         };
 
         let d1 = sm.step(TickInput {
@@ -1718,6 +1807,8 @@ mod tests {
             http: HttpStatus::Ok,
             dns: DnsStatus::Degraded,
             rssi_dbm: Some(-50),
+            rx_bytes_per_sec: None,
+            tx_bytes_per_sec: None,
         };
         for step in 0..6 {
             let d = sm.step(TickInput {
@@ -1748,6 +1839,8 @@ mod tests {
             http: HttpStatus::Ok,
             dns: DnsStatus::Failed,
             rssi_dbm: None,
+            rx_bytes_per_sec: None,
+            tx_bytes_per_sec: None,
         };
 
         let mut healed = false;
@@ -1776,6 +1869,8 @@ mod tests {
             http: HttpStatus::Ok,
             dns: DnsStatus::Ok,
             rssi_dbm: None,
+            rx_bytes_per_sec: None,
+            tx_bytes_per_sec: None,
         };
 
         sm.step(TickInput { now_ms: 1_000, avail: wwan_only(), wifi: None, wwan: Some(choppy_wwan.clone()) });
@@ -1850,6 +1945,8 @@ mod tests {
             http: HttpStatus::Ok,
             dns: DnsStatus::Ok,
             rssi_dbm: None,
+            rx_bytes_per_sec: None,
+            tx_bytes_per_sec: None,
         };
         sm.step(TickInput { now_ms: 50_000, avail: wwan_only(), wifi: None, wwan: Some(sluggish_edge_5g.clone()) });
         sm.step(TickInput { now_ms: 54_000, avail: wwan_only(), wifi: None, wwan: Some(sluggish_edge_5g.clone()) });
@@ -1878,5 +1975,166 @@ mod tests {
         });
         assert_eq!(d.wwan_action, WwanAction::SetTier(CellularTier::Auto5g));
         assert_eq!(sm.cellular_tier, CellularTier::Auto5g);
+    }
+
+    #[test]
+    fn busy_wwan_download_or_upload_suppresses_healing_but_dead_tx_retries_still_heal() {
+        let mut sm = StateMachine::new(Config::default());
+
+        // Saturated 5G speedtest / download: ICMP & DNS time out due to bufferbloat,
+        // but 40 MB/s (320 Mbps) RX is flowing -> must NOT trigger cellular band/mode changes!
+        let busy_download = ProbeResult {
+            loss_pct: 100.0,
+            median_rtt_ms: None,
+            jitter_ms: None,
+            http: HttpStatus::Failed,
+            dns: DnsStatus::Failed,
+            rssi_dbm: None,
+            rx_bytes_per_sec: Some(40_000_000),
+            tx_bytes_per_sec: Some(500_000),
+        };
+        for step in 0..5 {
+            let d = sm.step(TickInput {
+                now_ms: 1_000 + step * 3_000,
+                avail: wwan_only(),
+                wifi: None,
+                wwan: Some(busy_download.clone()),
+            });
+            assert_eq!(d.wwan_action, WwanAction::None);
+            assert!(
+                step == 0 || d.reason.contains("healing paused"),
+                "expected busy reason, got: {}",
+                d.reason
+            );
+        }
+
+        // Active upload with returning TCP ACKs (rx >= 4 KB/s) also suppresses healing.
+        let busy_upload = ProbeResult {
+            loss_pct: 100.0,
+            median_rtt_ms: None,
+            jitter_ms: None,
+            http: HttpStatus::Skipped,
+            dns: DnsStatus::Failed,
+            rssi_dbm: None,
+            rx_bytes_per_sec: Some(25_000),
+            tx_bytes_per_sec: Some(4_000_000),
+        };
+        for step in 0..5 {
+            let d = sm.step(TickInput {
+                now_ms: 20_000 + step * 3_000,
+                avail: wwan_only(),
+                wifi: None,
+                wwan: Some(busy_upload.clone()),
+            });
+            assert_eq!(d.wwan_action, WwanAction::None);
+        }
+
+        // Genuinely dead bearer where apps spam TX retries (100 KB/s TX) but RX is 0 B/s
+        // MUST still trigger cellular self-healing!
+        let dead_tx_retries = ProbeResult {
+            loss_pct: 100.0,
+            median_rtt_ms: None,
+            jitter_ms: None,
+            http: HttpStatus::Failed,
+            dns: DnsStatus::Failed,
+            rssi_dbm: None,
+            rx_bytes_per_sec: Some(0),
+            tx_bytes_per_sec: Some(1_000_000),
+        };
+        sm.step(TickInput {
+            now_ms: 40_000,
+            avail: wwan_only(),
+            wifi: None,
+            wwan: Some(dead_tx_retries.clone()),
+        });
+        let d = sm.step(TickInput {
+            now_ms: 43_000,
+            avail: wwan_only(),
+            wifi: None,
+            wwan: Some(dead_tx_retries),
+        });
+        assert_eq!(d.wwan_action, WwanAction::SetTier(CellularTier::NoN15g));
+    }
+
+    #[test]
+    fn busy_wwan_does_not_emergency_failback_onto_degraded_wifi() {
+        let mut sm = StateMachine::new(Config::default());
+        sm.step(TickInput {
+            now_ms: 1_000,
+            avail: both_up(),
+            wifi: Some(bad_wifi(None, 100.0, HttpStatus::Failed)),
+            wwan: Some(good_wwan(15.0)),
+        });
+        assert_eq!(sm.active, Some(Link::Wwan));
+
+        // While downloading at 200 Mbps on WWAN, probe times out due to bufferbloat.
+        // Wi-Fi is sluggish (150ms, not clean for recovery) -> must NOT emergency-failback to bad Wi-Fi.
+        let busy_wwan = ProbeResult {
+            loss_pct: 100.0,
+            median_rtt_ms: None,
+            jitter_ms: None,
+            http: HttpStatus::Failed,
+            dns: DnsStatus::Failed,
+            rssi_dbm: None,
+            rx_bytes_per_sec: Some(25_000_000),
+            tx_bytes_per_sec: Some(300_000),
+        };
+        let d = sm.step(TickInput {
+            now_ms: 10_000,
+            avail: both_up(),
+            wifi: Some(bad_wifi(Some(150.0), 5.0, HttpStatus::Ok)),
+            wwan: Some(busy_wwan),
+        });
+        assert_eq!(d.target_link, Some(Link::Wwan));
+        assert!(!d.switched);
+        assert_eq!(d.wwan_action, WwanAction::None);
+    }
+
+    #[test]
+    fn wifi_hotspot_without_default_route_never_triggers_nmcli_steering() {
+        // Wi-Fi in Hotspot (shared) mode has route_metric = None while WWAN has route_metric = Some(700).
+        assert_eq!(
+            StateMachine::compute_desired_wifi_steering(
+                Some(Link::Wwan),
+                None,
+                Some(700),
+                false,
+                None
+            ),
+            None
+        );
+        // Same if switched=true when Wi-Fi just became a Hotspot.
+        assert_eq!(
+            StateMachine::compute_desired_wifi_steering(
+                Some(Link::Wwan),
+                None,
+                Some(700),
+                true,
+                None
+            ),
+            None
+        );
+        // Once Wi-Fi is a real client uplink with a default route, steering applies normally.
+        assert_eq!(
+            StateMachine::compute_desired_wifi_steering(
+                Some(Link::Wwan),
+                Some(600),
+                Some(700),
+                false,
+                None
+            ),
+            Some((900, 150))
+        );
+        // Already satisfied with matching DNS priority -> no reapply needed.
+        assert_eq!(
+            StateMachine::compute_desired_wifi_steering(
+                Some(Link::Wwan),
+                Some(900),
+                Some(700),
+                false,
+                Some(150)
+            ),
+            None
+        );
     }
 }
