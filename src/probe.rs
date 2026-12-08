@@ -125,6 +125,21 @@ pub fn probe_interface(ifname: &str, cfg: &ProbeConfig, read_rssi: bool) -> io::
     })
 }
 
+/// Fast single-packet ICMP echo RTT probe (in ms) bound to `ifname`, used by the
+/// adaptive CAKE shaper during active transfers.
+pub fn probe_single_icmp_rtt(ifname: &str, timeout: Duration) -> io::Result<Option<f64>> {
+    let cfg = ProbeConfig {
+        icmp_count: 1,
+        icmp_timeout: timeout,
+        icmp_spacing: Duration::ZERO,
+        check_http: false,
+        check_dns: false,
+        ..ProbeConfig::default()
+    };
+    let (_loss, rtts) = run_icmp_burst(ifname, &cfg)?;
+    Ok(rtts.first().copied())
+}
+
 /// Pure statistical summary over received RTT samples (in ms).
 ///
 /// Uses median for RTT (immune to a single 5G RRC_IDLE radio-wakeup spike on packet #1)

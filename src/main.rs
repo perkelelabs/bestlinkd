@@ -1,5 +1,6 @@
 mod nm;
 mod probe;
+mod shaper;
 mod state;
 
 use std::env;
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::nm::{ModemInfo, UplinkSnapshot};
 use crate::probe::ProbeConfig;
+use crate::shaper::{ShaperAction, ShaperConfig, ShaperController, ShaperSample, ShaperStatus};
 use crate::state::{
     CellularSignal, CellularTier, Config, Link, LinkAvailability, Mode, ProbePlan, ProbeResult,
     StateMachine, TickInput, WwanAction, summarize_probe,
@@ -28,6 +30,7 @@ struct SharedState {
     sm: StateMachine,
     uplinks: UplinkSnapshot,
     modem: ModemInfo,
+    shaper: ShaperStatus,
     applied_wifi_metric: Option<u32>,
     applied_wifi_dns: Option<i32>,
     pending_manual_tier: Option<CellularTier>,
@@ -258,6 +261,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             sm: StateMachine::new(Config::default()),
             uplinks: UplinkSnapshot::default(),
             modem: ModemInfo::default(),
+            shaper: ShaperStatus::default(),
             applied_wifi_metric: None,
             applied_wifi_dns: None,
             pending_manual_tier: None,
@@ -268,8 +272,23 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         Condvar::new(),
     ));
 
+    let has_net_admin = if dry_run {
+        false
+    } else {
+        shaper::raise_net_admin_ambient()
+    };
+    if !dry_run && !has_net_admin {
+        eprintln!(
+            "[bestlinkd] CAKE shaper disabled (missing CAP_NET_ADMIN; run setcap cap_net_admin=ep ~/.local/bin/bestlinkd)"
+        );
+        shared.0.lock().unwrap().shaper.error = Some("missing CAP_NET_ADMIN".to_string());
+    }
+
     let ipc_shared = Arc::clone(&shared);
     let ipc_thread = thread::spawn(move || run_ipc_loop(listener, ipc_shared));
+
+    let shaper_shared = Arc::clone(&shared);
+    let shaper_thread = thread::spawn(move || run_shaper_loop(shaper_shared, has_net_admin));
 
     eprintln!(
         "[bestlinkd] started (interval={}s, dry_run={}, socket={})",
@@ -524,9 +543,148 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     eprintln!("[bestlinkd] shutting down");
     nm::disable_modem_signal_polling();
+    let _ = shaper_thread.join();
     let _ = ipc_thread.join();
     let _ = std::fs::remove_file(&sock_path);
     Ok(())
+}
+
+fn run_shaper_loop(shared: Arc<(Mutex<SharedState>, Condvar)>, has_net_admin: bool) {
+    if !has_net_admin {
+        return;
+    }
+
+    let mut ctrl = ShaperController::new(ShaperConfig::default());
+    let mut configured_iface: Option<String> = None;
+    let mut prev_counters: Option<(u64, u64, Instant)> = None;
+    let start = Instant::now();
+
+    while !SHUTDOWN.load(Ordering::SeqCst) {
+        let wwan_iface = {
+            let g = shared.0.lock().unwrap();
+            g.uplinks
+                .wwan
+                .as_ref()
+                .filter(|d| d.route_metric.is_some())
+                .map(|d| d.ip_iface.clone())
+        };
+
+        let Some(iface) = wwan_iface else {
+            if let Some(old) = configured_iface.take() {
+                shaper::teardown_cake(&old);
+                eprintln!("[bestlinkd] CAKE shaper torn down on {old}");
+            }
+            prev_counters = None;
+            {
+                let mut g = shared.0.lock().unwrap();
+                g.shaper.enabled = false;
+                g.shaper.active_iface = None;
+            }
+            thread::sleep(Duration::from_millis(500));
+            continue;
+        };
+
+        if configured_iface.as_deref() != Some(iface.as_str()) {
+            if let Some(old) = configured_iface.take() {
+                shaper::teardown_cake(&old);
+            }
+            ctrl = ShaperController::new(ShaperConfig::default());
+            match shaper::setup_cake(&iface, ctrl.dl_kbps, ctrl.ul_kbps) {
+                Ok(()) => {
+                    eprintln!(
+                        "[bestlinkd] CAKE shaper active on {iface} (base DL={} Mbps, UL={} Mbps)",
+                        ctrl.dl_kbps / 1000,
+                        ctrl.ul_kbps / 1000
+                    );
+                    configured_iface = Some(iface.clone());
+                    prev_counters = probe::read_iface_byte_counters(&iface)
+                        .map(|(rx, tx)| (rx, tx, Instant::now()));
+                    let mut g = shared.0.lock().unwrap();
+                    g.shaper = ShaperStatus {
+                        enabled: true,
+                        active_iface: Some(iface.clone()),
+                        dl_kbps: ctrl.dl_kbps,
+                        ul_kbps: ctrl.ul_kbps,
+                        baseline_rtt_ms: ctrl.baseline_rtt_ms,
+                        last_rtt_ms: ctrl.last_rtt_ms,
+                        cuts: ctrl.cuts,
+                        ramps: ctrl.ramps,
+                        error: None,
+                    };
+                }
+                Err(e) => {
+                    eprintln!("[bestlinkd] CAKE setup failed on {iface}: {e}");
+                    shared.0.lock().unwrap().shaper.error = Some(e);
+                    thread::sleep(Duration::from_secs(5));
+                    continue;
+                }
+            }
+        }
+
+        let now_inst = Instant::now();
+        let (rx_mbps, tx_mbps) = match (prev_counters, probe::read_iface_byte_counters(&iface)) {
+            (Some((prx, ptx, pt)), Some((rx, tx))) => {
+                let dt_s = now_inst.duration_since(pt).as_secs_f64().max(0.05);
+                let rx_m = (rx.saturating_sub(prx) as f64) * 8.0 / (dt_s * 1_000_000.0);
+                let tx_m = (tx.saturating_sub(ptx) as f64) * 8.0 / (dt_s * 1_000_000.0);
+                prev_counters = Some((rx, tx, now_inst));
+                (rx_m, tx_m)
+            }
+            (_, Some((rx, tx))) => {
+                prev_counters = Some((rx, tx, now_inst));
+                (0.0, 0.0)
+            }
+            _ => (0.0, 0.0),
+        };
+
+        let loaded = rx_mbps >= ctrl.cfg.active_rx_mbps || tx_mbps >= ctrl.cfg.active_tx_mbps;
+        let rtt_ms = if loaded || ctrl.baseline_rtt_ms.is_none() {
+            match probe::probe_single_icmp_rtt(&iface, Duration::from_millis(300)) {
+                Ok(rtt) => rtt,
+                Err(_) => None,
+            }
+        } else {
+            ctrl.last_rtt_ms
+        };
+
+        let action = ctrl.step(ShaperSample {
+            now_ms: start.elapsed().as_millis() as u64,
+            rtt_ms,
+            rx_mbps,
+            tx_mbps,
+        });
+
+        if let ShaperAction::SetRates { dl_kbps, ul_kbps } = action {
+            if let Err(e) = shaper::update_cake_rates(&iface, dl_kbps, ul_kbps) {
+                eprintln!("[bestlinkd] CAKE rate update failed on {iface}: {e}");
+                configured_iface = None;
+                shared.0.lock().unwrap().shaper.error = Some(e);
+            }
+        }
+
+        {
+            let mut g = shared.0.lock().unwrap();
+            g.shaper.enabled = configured_iface.is_some();
+            g.shaper.active_iface = configured_iface.clone();
+            g.shaper.dl_kbps = ctrl.dl_kbps;
+            g.shaper.ul_kbps = ctrl.ul_kbps;
+            g.shaper.baseline_rtt_ms = ctrl.baseline_rtt_ms;
+            g.shaper.last_rtt_ms = ctrl.last_rtt_ms;
+            g.shaper.cuts = ctrl.cuts;
+            g.shaper.ramps = ctrl.ramps;
+        }
+
+        let sleep_ms = if loaded { 250 } else { 1000 };
+        let deadline = Instant::now() + Duration::from_millis(sleep_ms);
+        while !SHUTDOWN.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    if let Some(iface) = configured_iface {
+        shaper::teardown_cake(&iface);
+        eprintln!("[bestlinkd] CAKE shaper torn down on {iface}");
+    }
 }
 
 fn execute_wwan_action(action: WwanAction, wwan_conn_name: Option<&str>, dry_run: bool) {
@@ -714,6 +872,29 @@ fn format_human_status(st: &SharedState) -> String {
             ));
         }
         None => s.push_str("wwan:     disconnected\n"),
+    }
+
+    if st.shaper.enabled {
+        let base_s = st
+            .shaper
+            .baseline_rtt_ms
+            .map(|v| format!("{v:.1}ms"))
+            .unwrap_or_else(|| "n/a".to_string());
+        let last_s = st
+            .shaper
+            .last_rtt_ms
+            .map(|v| format!("{v:.1}ms"))
+            .unwrap_or_else(|| "n/a".to_string());
+        s.push_str(&format!(
+            "shaper:   CAKE on {} | DL={} Mbps UL={} Mbps | base_rtt={base_s} last_rtt={last_s} | cuts={} ramps={}\n",
+            st.shaper.active_iface.as_deref().unwrap_or("wwan0"),
+            st.shaper.dl_kbps / 1000,
+            st.shaper.ul_kbps / 1000,
+            st.shaper.cuts,
+            st.shaper.ramps,
+        ));
+    } else if let Some(ref err) = st.shaper.error {
+        s.push_str(&format!("shaper:   disabled ({err})\n"));
     }
 
     s
