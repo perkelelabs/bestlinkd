@@ -943,13 +943,11 @@ fn format_human_status(st: &SharedState) -> String {
             .map(|v| format!("{v:.1}ms"))
             .unwrap_or_else(|| "n/a".to_string());
         s.push_str(&format!(
-            "shaper:   CAKE ({}) on {} | DL={}/{} Mbps UL={}/{} Mbps | bloat={}ms | base_rtt={base_s} last_rtt={last_s} | cuts={} ramps={}\n",
+            "shaper:   CAKE ({}) on {} | DL={} Mbps UL={} Mbps | bloat={}ms | base_rtt={base_s} last_rtt={last_s} | cuts={} ramps={}\n",
             st.shaper.mode.as_str(),
             st.shaper.active_iface.as_deref().unwrap_or("wwan0"),
             st.shaper.dl_kbps / 1000,
-            st.shaper.max_dl_kbps / 1000,
             st.shaper.ul_kbps / 1000,
-            st.shaper.max_ul_kbps / 1000,
             st.shaper.delay_threshold_ms as u32,
             st.shaper.cuts,
             st.shaper.ramps,

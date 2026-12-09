@@ -34,12 +34,6 @@ impl ShaperMode {
         match self {
             ShaperMode::Auto | ShaperMode::Off => ShaperConfig::default(),
             ShaperMode::LowLatency => ShaperConfig {
-                min_dl_kbps: 10_000,
-                base_dl_kbps: 150_000,
-                max_dl_kbps: 400_000,
-                min_ul_kbps: 5_000,
-                base_ul_kbps: 30_000,
-                max_ul_kbps: 80_000,
                 delay_threshold_ms: 15.0,
                 clean_threshold_ms: 10.0,
                 active_rx_mbps: 1.0,
@@ -47,6 +41,7 @@ impl ShaperMode {
                 ramp_load_ratio: 0.60,
                 cut_cooldown_ms: 300,
                 ramp_cooldown_ms: 500,
+                ..ShaperConfig::default()
             },
         }
     }
@@ -79,12 +74,12 @@ pub struct ShaperConfig {
 impl Default for ShaperConfig {
     fn default() -> Self {
         Self {
-            min_dl_kbps: 15_000,   // 15 Mbps floor
-            base_dl_kbps: 200_000, // 200 Mbps starting / idle target
-            max_dl_kbps: 650_000,  // 650 Mbps ceiling
-            min_ul_kbps: 5_000,    // 5 Mbps floor
-            base_ul_kbps: 45_000,  // 45 Mbps starting / idle target
-            max_ul_kbps: 150_000,  // 150 Mbps ceiling
+            min_dl_kbps: 5_000,      // 5 Mbps floor (handles slow 4G too)
+            base_dl_kbps: 200_000,   // 200 Mbps starting / idle target
+            max_dl_kbps: 2_500_000,  // 2.5 Gbps ceiling (auto-adapts freely to link capacity)
+            min_ul_kbps: 2_000,      // 2 Mbps floor
+            base_ul_kbps: 45_000,    // 45 Mbps starting / idle target
+            max_ul_kbps: 1_000_000,  // 1 Gbps ceiling
             delay_threshold_ms: 30.0,
             clean_threshold_ms: 18.0,
             active_rx_mbps: 1.5,

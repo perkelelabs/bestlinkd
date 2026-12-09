@@ -202,9 +202,9 @@ export class BestlinkIndicator {
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('WWAN Shaper (CAKE)'));
 
         this._shaperItems = {
-            auto: new PopupMenu.PopupMenuItem('CAKE Auto (30ms, up to 650 Mbps)'),
-            'low-latency': new PopupMenu.PopupMenuItem('CAKE Low-Latency (15ms, strict)'),
-            off: new PopupMenu.PopupMenuItem('Shaper Off (raw fq_codel)'),
+            auto: new PopupMenu.PopupMenuItem('CAKE Auto (balanced)'),
+            'low-latency': new PopupMenu.PopupMenuItem('CAKE Low-Latency (strict)'),
+            off: new PopupMenu.PopupMenuItem('Shaper Off'),
         };
 
         for (const [shaperMode, item] of Object.entries(this._shaperItems)) {
