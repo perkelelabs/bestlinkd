@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 use crate::nm::{ModemInfo, UplinkSnapshot};
 use crate::probe::ProbeConfig;
-use crate::shaper::{ShaperAction, ShaperConfig, ShaperController, ShaperSample, ShaperStatus};
+use crate::shaper::{
+    ShaperAction, ShaperController, ShaperMode, ShaperSample, ShaperStatus,
+};
 use crate::state::{
     CellularSignal, CellularTier, Config, Link, LinkAvailability, Mode, ProbePlan, ProbeResult,
     StateMachine, TickInput, WwanAction, summarize_probe,
@@ -57,6 +59,7 @@ fn main() {
         "status" => cmd_status(&args[1..]),
         "mode" => cmd_mode(&args[1..]),
         "cellular" => cmd_cellular(&args[1..]),
+        "shaper" => cmd_shaper(&args[1..]),
         "probe" => cmd_probe(),
         "help" | "-h" | "--help" => {
             print_usage();
@@ -85,6 +88,7 @@ Usage:
   bestlinkd status [--json]                      Show live daemon status
   bestlinkd mode <auto|wifi|wwan>                Set steering mode
   bestlinkd cellular <5g|5g-no-n1|4g-pref|4g>    Set cellular radio tier
+  bestlinkd shaper <auto|low-latency|off>        Set WWAN CAKE shaper mode
   bestlinkd probe                                One-shot live probe of Wi-Fi and WWAN
   bestlinkd help                                 Show this help"
     );
@@ -218,6 +222,20 @@ fn cmd_cellular(args: &[String]) -> Result<(), String> {
         ));
     };
     let resp = send_ipc(&format!("cellular {}", tier.as_str()))?;
+    print!("{resp}");
+    Ok(())
+}
+
+fn cmd_shaper(args: &[String]) -> Result<(), String> {
+    let Some(val) = args.first() else {
+        return Err("missing shaper mode (expected: auto, low-latency, or off)".to_string());
+    };
+    let Some(mode) = ShaperMode::parse(val) else {
+        return Err(format!(
+            "invalid shaper mode '{val}' (expected: auto, low-latency, or off)"
+        ));
+    };
+    let resp = send_ipc(&format!("shaper {}", mode.as_str()))?;
     print!("{resp}");
     Ok(())
 }
@@ -554,20 +572,40 @@ fn run_shaper_loop(shared: Arc<(Mutex<SharedState>, Condvar)>, has_net_admin: bo
         return;
     }
 
-    let mut ctrl = ShaperController::new(ShaperConfig::default());
+    let mut active_mode = ShaperMode::Auto;
+    let mut ctrl = ShaperController::new(active_mode.config());
     let mut configured_iface: Option<String> = None;
     let mut prev_counters: Option<(u64, u64, Instant)> = None;
     let start = Instant::now();
 
     while !SHUTDOWN.load(Ordering::SeqCst) {
-        let wwan_iface = {
+        let (wwan_iface, desired_mode) = {
             let g = shared.0.lock().unwrap();
-            g.uplinks
+            let iface = g
+                .uplinks
                 .wwan
                 .as_ref()
                 .filter(|d| d.route_metric.is_some())
-                .map(|d| d.ip_iface.clone())
+                .map(|d| d.ip_iface.clone());
+            (iface, g.shaper.mode)
         };
+
+        if desired_mode == ShaperMode::Off {
+            if let Some(old) = configured_iface.take() {
+                shaper::teardown_cake(&old);
+                eprintln!("[bestlinkd] CAKE shaper disabled on {old}");
+            }
+            active_mode = ShaperMode::Off;
+            prev_counters = None;
+            {
+                let mut g = shared.0.lock().unwrap();
+                g.shaper.enabled = false;
+                g.shaper.active_iface = None;
+                g.shaper.error = None;
+            }
+            thread::sleep(Duration::from_millis(300));
+            continue;
+        }
 
         let Some(iface) = wwan_iface else {
             if let Some(old) = configured_iface.take() {
@@ -584,27 +622,35 @@ fn run_shaper_loop(shared: Arc<(Mutex<SharedState>, Condvar)>, has_net_admin: bo
             continue;
         };
 
-        if configured_iface.as_deref() != Some(iface.as_str()) {
-            if let Some(old) = configured_iface.take() {
+        if configured_iface.as_deref() != Some(iface.as_str()) || active_mode != desired_mode {
+            let is_new_iface = configured_iface.as_deref() != Some(iface.as_str());
+            if is_new_iface && let Some(old) = configured_iface.take() {
                 shaper::teardown_cake(&old);
             }
-            ctrl = ShaperController::new(ShaperConfig::default());
+            active_mode = desired_mode;
+            ctrl = ShaperController::new(active_mode.config());
             match shaper::setup_cake(&iface, ctrl.dl_kbps, ctrl.ul_kbps) {
                 Ok(()) => {
                     eprintln!(
-                        "[bestlinkd] CAKE shaper active on {iface} (base DL={} Mbps, UL={} Mbps)",
+                        "[bestlinkd] CAKE shaper active on {iface} (mode={}, base DL={} Mbps, UL={} Mbps, bloat={}ms)",
+                        active_mode.as_str(),
                         ctrl.dl_kbps / 1000,
-                        ctrl.ul_kbps / 1000
+                        ctrl.ul_kbps / 1000,
+                        ctrl.cfg.delay_threshold_ms as u32
                     );
                     configured_iface = Some(iface.clone());
                     prev_counters = probe::read_iface_byte_counters(&iface)
                         .map(|(rx, tx)| (rx, tx, Instant::now()));
                     let mut g = shared.0.lock().unwrap();
                     g.shaper = ShaperStatus {
+                        mode: active_mode,
                         enabled: true,
                         active_iface: Some(iface.clone()),
                         dl_kbps: ctrl.dl_kbps,
                         ul_kbps: ctrl.ul_kbps,
+                        max_dl_kbps: ctrl.cfg.max_dl_kbps,
+                        max_ul_kbps: ctrl.cfg.max_ul_kbps,
+                        delay_threshold_ms: ctrl.cfg.delay_threshold_ms,
                         baseline_rtt_ms: ctrl.baseline_rtt_ms,
                         last_rtt_ms: ctrl.last_rtt_ms,
                         cuts: ctrl.cuts,
@@ -654,12 +700,12 @@ fn run_shaper_loop(shared: Arc<(Mutex<SharedState>, Condvar)>, has_net_admin: bo
             tx_mbps,
         });
 
-        if let ShaperAction::SetRates { dl_kbps, ul_kbps } = action {
-            if let Err(e) = shaper::update_cake_rates(&iface, dl_kbps, ul_kbps) {
-                eprintln!("[bestlinkd] CAKE rate update failed on {iface}: {e}");
-                configured_iface = None;
-                shared.0.lock().unwrap().shaper.error = Some(e);
-            }
+        if let ShaperAction::SetRates { dl_kbps, ul_kbps } = action
+            && let Err(e) = shaper::update_cake_rates(&iface, dl_kbps, ul_kbps)
+        {
+            eprintln!("[bestlinkd] CAKE rate update failed on {iface}: {e}");
+            configured_iface = None;
+            shared.0.lock().unwrap().shaper.error = Some(e);
         }
 
         {
@@ -668,6 +714,9 @@ fn run_shaper_loop(shared: Arc<(Mutex<SharedState>, Condvar)>, has_net_admin: bo
             g.shaper.active_iface = configured_iface.clone();
             g.shaper.dl_kbps = ctrl.dl_kbps;
             g.shaper.ul_kbps = ctrl.ul_kbps;
+            g.shaper.max_dl_kbps = ctrl.cfg.max_dl_kbps;
+            g.shaper.max_ul_kbps = ctrl.cfg.max_ul_kbps;
+            g.shaper.delay_threshold_ms = ctrl.cfg.delay_threshold_ms;
             g.shaper.baseline_rtt_ms = ctrl.baseline_rtt_ms;
             g.shaper.last_rtt_ms = ctrl.last_rtt_ms;
             g.shaper.cuts = ctrl.cuts;
@@ -809,6 +858,14 @@ fn handle_ipc_client(mut stream: UnixStream, shared: &Arc<(Mutex<SharedState>, C
         } else {
             format!("error: invalid cellular tier '{rest}'\n")
         }
+    } else if let Some(rest) = cmd.strip_prefix("shaper ") {
+        if let Some(mode) = ShaperMode::parse(rest) {
+            let mut g = lock.lock().unwrap();
+            g.shaper.mode = mode;
+            format!("shaper mode set to {}\n", mode.as_str())
+        } else {
+            format!("error: invalid shaper mode '{rest}' (expected: auto, low-latency, or off)\n")
+        }
     } else {
         format!("error: unknown command '{cmd}'\n")
     };
@@ -886,13 +943,19 @@ fn format_human_status(st: &SharedState) -> String {
             .map(|v| format!("{v:.1}ms"))
             .unwrap_or_else(|| "n/a".to_string());
         s.push_str(&format!(
-            "shaper:   CAKE on {} | DL={} Mbps UL={} Mbps | base_rtt={base_s} last_rtt={last_s} | cuts={} ramps={}\n",
+            "shaper:   CAKE ({}) on {} | DL={}/{} Mbps UL={}/{} Mbps | bloat={}ms | base_rtt={base_s} last_rtt={last_s} | cuts={} ramps={}\n",
+            st.shaper.mode.as_str(),
             st.shaper.active_iface.as_deref().unwrap_or("wwan0"),
             st.shaper.dl_kbps / 1000,
+            st.shaper.max_dl_kbps / 1000,
             st.shaper.ul_kbps / 1000,
+            st.shaper.max_ul_kbps / 1000,
+            st.shaper.delay_threshold_ms as u32,
             st.shaper.cuts,
             st.shaper.ramps,
         ));
+    } else if st.shaper.mode == ShaperMode::Off {
+        s.push_str("shaper:   off (raw fq_codel)\n");
     } else if let Some(ref err) = st.shaper.error {
         s.push_str(&format!("shaper:   disabled ({err})\n"));
     }
@@ -972,8 +1035,43 @@ fn format_json_status(st: &SharedState) -> String {
         .map(|v| format!("{v:.1}"))
         .unwrap_or_else(|| "null".to_string());
 
+    let shaper_iface = st
+        .shaper
+        .active_iface
+        .as_ref()
+        .map(|s| format!("\"{}\"", json_escape(s)))
+        .unwrap_or_else(|| "null".to_string());
+    let shaper_base_rtt = st
+        .shaper
+        .baseline_rtt_ms
+        .map(|v| format!("{v:.1}"))
+        .unwrap_or_else(|| "null".to_string());
+    let shaper_last_rtt = st
+        .shaper
+        .last_rtt_ms
+        .map(|v| format!("{v:.1}"))
+        .unwrap_or_else(|| "null".to_string());
+    let shaper_err = st
+        .shaper
+        .error
+        .as_ref()
+        .map(|e| format!("\"{}\"", json_escape(e)))
+        .unwrap_or_else(|| "null".to_string());
+    let shaper_json = format!(
+        "{{\"mode\":\"{}\",\"enabled\":{},\"iface\":{shaper_iface},\"dl_mbps\":{},\"ul_mbps\":{},\"max_dl_mbps\":{},\"max_ul_mbps\":{},\"delay_threshold_ms\":{},\"baseline_rtt_ms\":{shaper_base_rtt},\"last_rtt_ms\":{shaper_last_rtt},\"cuts\":{},\"ramps\":{},\"error\":{shaper_err}}}",
+        st.shaper.mode.as_str(),
+        st.shaper.enabled,
+        st.shaper.dl_kbps / 1000,
+        st.shaper.ul_kbps / 1000,
+        st.shaper.max_dl_kbps / 1000,
+        st.shaper.max_ul_kbps / 1000,
+        st.shaper.delay_threshold_ms as u32,
+        st.shaper.cuts,
+        st.shaper.ramps,
+    );
+
     format!(
-        "{{\"active\":{active},\"mode\":\"{}\",\"switches\":{},\"wwan_heals\":{},\"cellular_tier\":\"{}\",\"uptime_s\":{},\"dry_run\":{},\"roaming\":{},\"reason\":\"{}\",\"wifi\":{{\"connection\":{wifi_conn},\"metric\":{wifi_metric},\"probe\":{wifi_json}}},\"wwan\":{{\"connection\":{wwan_conn},\"tech\":{wwan_tech},\"tier\":\"{}\",\"signal_pct\":{wwan_sig_pct},\"rsrp_dbm\":{wwan_rsrp},\"sinr_db\":{wwan_sinr},\"metric\":{wwan_metric},\"probe\":{wwan_json}}}}}\n",
+        "{{\"active\":{active},\"mode\":\"{}\",\"switches\":{},\"wwan_heals\":{},\"cellular_tier\":\"{}\",\"uptime_s\":{},\"dry_run\":{},\"roaming\":{},\"reason\":\"{}\",\"wifi\":{{\"connection\":{wifi_conn},\"metric\":{wifi_metric},\"probe\":{wifi_json}}},\"wwan\":{{\"connection\":{wwan_conn},\"tech\":{wwan_tech},\"tier\":\"{}\",\"signal_pct\":{wwan_sig_pct},\"rsrp_dbm\":{wwan_rsrp},\"sinr_db\":{wwan_sinr},\"metric\":{wwan_metric},\"probe\":{wwan_json}}},\"shaper\":{shaper_json}}}\n",
         st.sm.mode.as_str(),
         st.sm.switch_count,
         st.sm.wwan_heal_count,

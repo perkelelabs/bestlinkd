@@ -1,5 +1,57 @@
 use std::process::Command;
 
+/// User-selectable adaptive CAKE shaper profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShaperMode {
+    /// Balanced adaptive CAKE (30 ms bloat threshold, up to 650 Mbps DL / 150 Mbps UL).
+    #[default]
+    Auto,
+    /// Tighter low-latency CAKE (15 ms bloat threshold, up to 400 Mbps DL / 80 Mbps UL).
+    LowLatency,
+    /// Shaper disabled (tears down CAKE and restores raw fq_codel).
+    Off,
+}
+
+impl ShaperMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShaperMode::Auto => "auto",
+            ShaperMode::LowLatency => "low-latency",
+            ShaperMode::Off => "off",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "on" | "cake" | "balanced" => Some(ShaperMode::Auto),
+            "low-latency" | "lowlatency" | "strict" | "gaming" => Some(ShaperMode::LowLatency),
+            "off" | "disable" | "disabled" | "none" => Some(ShaperMode::Off),
+            _ => None,
+        }
+    }
+
+    pub fn config(self) -> ShaperConfig {
+        match self {
+            ShaperMode::Auto | ShaperMode::Off => ShaperConfig::default(),
+            ShaperMode::LowLatency => ShaperConfig {
+                min_dl_kbps: 10_000,
+                base_dl_kbps: 150_000,
+                max_dl_kbps: 400_000,
+                min_ul_kbps: 5_000,
+                base_ul_kbps: 30_000,
+                max_ul_kbps: 80_000,
+                delay_threshold_ms: 15.0,
+                clean_threshold_ms: 10.0,
+                active_rx_mbps: 1.0,
+                active_tx_mbps: 0.4,
+                ramp_load_ratio: 0.60,
+                cut_cooldown_ms: 300,
+                ramp_cooldown_ms: 500,
+            },
+        }
+    }
+}
+
 /// Configuration for the adaptive CAKE autorate controller on `wwan0` + `ifb0`.
 #[derive(Debug, Clone)]
 pub struct ShaperConfig {
@@ -66,10 +118,14 @@ pub enum ShaperAction {
 /// Snapshot of live shaper state for `bestlinkd status`.
 #[derive(Debug, Clone, Default)]
 pub struct ShaperStatus {
+    pub mode: ShaperMode,
     pub enabled: bool,
     pub active_iface: Option<String>,
     pub dl_kbps: u32,
     pub ul_kbps: u32,
+    pub max_dl_kbps: u32,
+    pub max_ul_kbps: u32,
+    pub delay_threshold_ms: f64,
     pub baseline_rtt_ms: Option<f64>,
     pub last_rtt_ms: Option<f64>,
     pub cuts: u64,
@@ -527,5 +583,15 @@ mod tests {
             });
         }
         assert_eq!(ctrl.dl_kbps, ctrl.cfg.base_dl_kbps);
+    }
+
+    #[test]
+    fn parses_shaper_modes_and_presets() {
+        assert_eq!(ShaperMode::parse("auto"), Some(ShaperMode::Auto));
+        assert_eq!(ShaperMode::parse("low-latency"), Some(ShaperMode::LowLatency));
+        assert_eq!(ShaperMode::parse("strict"), Some(ShaperMode::LowLatency));
+        assert_eq!(ShaperMode::parse("off"), Some(ShaperMode::Off));
+        assert_eq!(ShaperMode::parse("bogus"), None);
+        assert!(ShaperMode::LowLatency.config().delay_threshold_ms < ShaperMode::Auto.config().delay_threshold_ms);
     }
 }

@@ -163,6 +163,13 @@ export class BestlinkIndicator {
         this._wwanItem.label.add_style_class_name('bestlinkd-detail');
         this.menu.addMenuItem(this._wwanItem);
 
+        this._shaperItem = new PopupMenu.PopupMenuItem('Shaper: --', {
+            reactive: false,
+            can_focus: false,
+        });
+        this._shaperItem.label.add_style_class_name('bestlinkd-detail');
+        this.menu.addMenuItem(this._shaperItem);
+
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         // Mode switcher items
@@ -189,6 +196,19 @@ export class BestlinkIndicator {
 
         for (const [tier, item] of Object.entries(this._tierItems)) {
             item.connect('activate', () => this._sendCommand(`cellular ${tier}`));
+            this.menu.addMenuItem(item);
+        }
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('WWAN Shaper (CAKE)'));
+
+        this._shaperItems = {
+            auto: new PopupMenu.PopupMenuItem('CAKE Auto (30ms, up to 650 Mbps)'),
+            'low-latency': new PopupMenu.PopupMenuItem('CAKE Low-Latency (15ms, strict)'),
+            off: new PopupMenu.PopupMenuItem('Shaper Off (raw fq_codel)'),
+        };
+
+        for (const [shaperMode, item] of Object.entries(this._shaperItems)) {
+            item.connect('activate', () => this._sendCommand(`shaper ${shaperMode}`));
             this.menu.addMenuItem(item);
         }
 
@@ -246,9 +266,12 @@ export class BestlinkIndicator {
         this._reasonItem.label.text = 'Start with: systemctl --user start bestlinkd';
         this._wifiItem.label.text = 'Wi-Fi: --';
         this._wwanItem.label.text = 'WWAN: --';
+        this._shaperItem.label.text = 'Shaper: --';
         for (const item of Object.values(this._modeItems))
             item.setOrnament(PopupMenu.Ornament.NONE);
         for (const item of Object.values(this._tierItems))
+            item.setOrnament(PopupMenu.Ornament.NONE);
+        for (const item of Object.values(this._shaperItems))
             item.setOrnament(PopupMenu.Ornament.NONE);
     }
 
@@ -319,12 +342,30 @@ export class BestlinkIndicator {
             this._wwanItem.label.text = 'WWAN: disconnected';
         }
 
+        const sh = st.shaper;
+        if (sh?.enabled) {
+            const base = sh.baseline_rtt_ms !== null && sh.baseline_rtt_ms !== undefined
+                ? `, base ${Math.round(sh.baseline_rtt_ms)}ms`
+                : '';
+            this._shaperItem.label.text = `Shaper (CAKE ${sh.mode}): ${sh.dl_mbps}/${sh.ul_mbps} Mbps${base} (${sh.cuts} cuts)`;
+        } else if (sh?.mode === 'off') {
+            this._shaperItem.label.text = 'Shaper: off (raw fq_codel)';
+        } else if (sh?.error) {
+            this._shaperItem.label.text = `Shaper: disabled (${sh.error})`;
+        } else {
+            this._shaperItem.label.text = 'Shaper: idle';
+        }
+
         for (const [mode, item] of Object.entries(this._modeItems))
             item.setOrnament(st.mode === mode ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
 
         const activeTier = st.cellular_tier || st.wwan?.tier;
         for (const [tier, item] of Object.entries(this._tierItems))
             item.setOrnament(activeTier === tier ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
+
+        const activeShaper = sh?.mode || 'auto';
+        for (const [shaperMode, item] of Object.entries(this._shaperItems))
+            item.setOrnament(activeShaper === shaperMode ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
     }
 
     disable() {
