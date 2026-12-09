@@ -199,18 +199,13 @@ export class BestlinkIndicator {
             this.menu.addMenuItem(item);
         }
 
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem('WWAN Shaper (CAKE)'));
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
-        this._shaperItems = {
-            auto: new PopupMenu.PopupMenuItem('CAKE Auto (balanced)'),
-            'low-latency': new PopupMenu.PopupMenuItem('CAKE Low-Latency (strict)'),
-            off: new PopupMenu.PopupMenuItem('Shaper Off'),
-        };
-
-        for (const [shaperMode, item] of Object.entries(this._shaperItems)) {
-            item.connect('activate', () => this._sendCommand(`shaper ${shaperMode}`));
-            this.menu.addMenuItem(item);
-        }
+        this._shaperSwitch = new PopupMenu.PopupSwitchMenuItem('WWAN Shaper (CAKE)', true);
+        this._shaperSwitch.connect('toggled', (_item, state) => {
+            this._sendCommand(`shaper ${state ? 'on' : 'off'}`);
+        });
+        this.menu.addMenuItem(this._shaperSwitch);
 
         this.menu.connect('open-state-changed', (_menu, isOpen) => {
             if (isOpen)
@@ -271,8 +266,7 @@ export class BestlinkIndicator {
             item.setOrnament(PopupMenu.Ornament.NONE);
         for (const item of Object.values(this._tierItems))
             item.setOrnament(PopupMenu.Ornament.NONE);
-        for (const item of Object.values(this._shaperItems))
-            item.setOrnament(PopupMenu.Ornament.NONE);
+        this._shaperSwitch.setToggleState(false);
     }
 
     _renderStatus(st) {
@@ -347,9 +341,9 @@ export class BestlinkIndicator {
             const base = sh.baseline_rtt_ms !== null && sh.baseline_rtt_ms !== undefined
                 ? `, base ${Math.round(sh.baseline_rtt_ms)}ms`
                 : '';
-            this._shaperItem.label.text = `Shaper (CAKE ${sh.mode}): ${sh.dl_mbps}/${sh.ul_mbps} Mbps${base} (${sh.cuts} cuts)`;
+            this._shaperItem.label.text = `Shaper: CAKE ${sh.dl_mbps}/${sh.ul_mbps} Mbps${base} (${sh.cuts} cuts)`;
         } else if (sh?.mode === 'off') {
-            this._shaperItem.label.text = 'Shaper: off (raw fq_codel)';
+            this._shaperItem.label.text = 'Shaper: off';
         } else if (sh?.error) {
             this._shaperItem.label.text = `Shaper: disabled (${sh.error})`;
         } else {
@@ -363,9 +357,8 @@ export class BestlinkIndicator {
         for (const [tier, item] of Object.entries(this._tierItems))
             item.setOrnament(activeTier === tier ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
 
-        const activeShaper = sh?.mode || 'auto';
-        for (const [shaperMode, item] of Object.entries(this._shaperItems))
-            item.setOrnament(activeShaper === shaperMode ? PopupMenu.Ornament.DOT : PopupMenu.Ornament.NONE);
+        const shaperOn = sh ? sh.mode !== 'off' : true;
+        this._shaperSwitch.setToggleState(shaperOn);
     }
 
     disable() {

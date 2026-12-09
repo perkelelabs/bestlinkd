@@ -88,7 +88,7 @@ Usage:
   bestlinkd status [--json]                      Show live daemon status
   bestlinkd mode <auto|wifi|wwan>                Set steering mode
   bestlinkd cellular <5g|5g-no-n1|4g-pref|4g>    Set cellular radio tier
-  bestlinkd shaper <auto|low-latency|off>        Set WWAN CAKE shaper mode
+  bestlinkd shaper <on|off>                      Toggle WWAN CAKE shaper
   bestlinkd probe                                One-shot live probe of Wi-Fi and WWAN
   bestlinkd help                                 Show this help"
     );
@@ -228,12 +228,10 @@ fn cmd_cellular(args: &[String]) -> Result<(), String> {
 
 fn cmd_shaper(args: &[String]) -> Result<(), String> {
     let Some(val) = args.first() else {
-        return Err("missing shaper mode (expected: auto, low-latency, or off)".to_string());
+        return Err("missing shaper state (expected: on or off)".to_string());
     };
     let Some(mode) = ShaperMode::parse(val) else {
-        return Err(format!(
-            "invalid shaper mode '{val}' (expected: auto, low-latency, or off)"
-        ));
+        return Err(format!("invalid shaper state '{val}' (expected: on or off)"));
     };
     let resp = send_ipc(&format!("shaper {}", mode.as_str()))?;
     print!("{resp}");
@@ -572,7 +570,7 @@ fn run_shaper_loop(shared: Arc<(Mutex<SharedState>, Condvar)>, has_net_admin: bo
         return;
     }
 
-    let mut active_mode = ShaperMode::Auto;
+    let mut active_mode = ShaperMode::On;
     let mut ctrl = ShaperController::new(active_mode.config());
     let mut configured_iface: Option<String> = None;
     let mut prev_counters: Option<(u64, u64, Instant)> = None;
@@ -864,7 +862,7 @@ fn handle_ipc_client(mut stream: UnixStream, shared: &Arc<(Mutex<SharedState>, C
             g.shaper.mode = mode;
             format!("shaper mode set to {}\n", mode.as_str())
         } else {
-            format!("error: invalid shaper mode '{rest}' (expected: auto, low-latency, or off)\n")
+            format!("error: invalid shaper state '{rest}' (expected: on or off)\n")
         }
     } else {
         format!("error: unknown command '{cmd}'\n")

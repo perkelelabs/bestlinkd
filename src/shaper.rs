@@ -1,13 +1,11 @@
 use std::process::Command;
 
-/// User-selectable adaptive CAKE shaper profile.
+/// User-selectable adaptive CAKE shaper state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShaperMode {
-    /// Balanced adaptive CAKE (30 ms bloat threshold, up to 650 Mbps DL / 150 Mbps UL).
+    /// Adaptive CAKE enabled (auto-adapts to link capacity and keeps bufferbloat low).
     #[default]
-    Auto,
-    /// Tighter low-latency CAKE (15 ms bloat threshold, up to 400 Mbps DL / 80 Mbps UL).
-    LowLatency,
+    On,
     /// Shaper disabled (tears down CAKE and restores raw fq_codel).
     Off,
 }
@@ -15,35 +13,21 @@ pub enum ShaperMode {
 impl ShaperMode {
     pub fn as_str(self) -> &'static str {
         match self {
-            ShaperMode::Auto => "auto",
-            ShaperMode::LowLatency => "low-latency",
+            ShaperMode::On => "on",
             ShaperMode::Off => "off",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "auto" | "on" | "cake" | "balanced" => Some(ShaperMode::Auto),
-            "low-latency" | "lowlatency" | "strict" | "gaming" => Some(ShaperMode::LowLatency),
-            "off" | "disable" | "disabled" | "none" => Some(ShaperMode::Off),
+            "on" | "auto" | "cake" | "1" | "true" => Some(ShaperMode::On),
+            "off" | "disable" | "disabled" | "none" | "0" | "false" => Some(ShaperMode::Off),
             _ => None,
         }
     }
 
     pub fn config(self) -> ShaperConfig {
-        match self {
-            ShaperMode::Auto | ShaperMode::Off => ShaperConfig::default(),
-            ShaperMode::LowLatency => ShaperConfig {
-                delay_threshold_ms: 15.0,
-                clean_threshold_ms: 10.0,
-                active_rx_mbps: 1.0,
-                active_tx_mbps: 0.4,
-                ramp_load_ratio: 0.60,
-                cut_cooldown_ms: 300,
-                ramp_cooldown_ms: 500,
-                ..ShaperConfig::default()
-            },
-        }
+        ShaperConfig::default()
     }
 }
 
@@ -80,12 +64,12 @@ impl Default for ShaperConfig {
             min_ul_kbps: 2_000,      // 2 Mbps floor
             base_ul_kbps: 45_000,    // 45 Mbps starting / idle target
             max_ul_kbps: 1_000_000,  // 1 Gbps ceiling
-            delay_threshold_ms: 30.0,
-            clean_threshold_ms: 18.0,
+            delay_threshold_ms: 25.0,
+            clean_threshold_ms: 15.0,
             active_rx_mbps: 1.5,
             active_tx_mbps: 0.5,
             ramp_load_ratio: 0.55,
-            cut_cooldown_ms: 350,
+            cut_cooldown_ms: 300,
             ramp_cooldown_ms: 400,
         }
     }
@@ -582,11 +566,9 @@ mod tests {
 
     #[test]
     fn parses_shaper_modes_and_presets() {
-        assert_eq!(ShaperMode::parse("auto"), Some(ShaperMode::Auto));
-        assert_eq!(ShaperMode::parse("low-latency"), Some(ShaperMode::LowLatency));
-        assert_eq!(ShaperMode::parse("strict"), Some(ShaperMode::LowLatency));
+        assert_eq!(ShaperMode::parse("on"), Some(ShaperMode::On));
+        assert_eq!(ShaperMode::parse("auto"), Some(ShaperMode::On));
         assert_eq!(ShaperMode::parse("off"), Some(ShaperMode::Off));
         assert_eq!(ShaperMode::parse("bogus"), None);
-        assert!(ShaperMode::LowLatency.config().delay_threshold_ms < ShaperMode::Auto.config().delay_threshold_ms);
     }
 }
