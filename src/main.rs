@@ -681,14 +681,14 @@ fn run_shaper_loop(shared: Arc<(Mutex<SharedState>, Condvar)>, has_net_admin: bo
             _ => (0.0, 0.0),
         };
 
-        let loaded = rx_mbps >= ctrl.cfg.active_rx_mbps || tx_mbps >= ctrl.cfg.active_tx_mbps;
+        let loaded = ctrl.is_loaded(rx_mbps, tx_mbps);
         let rtt_ms = if loaded || ctrl.baseline_rtt_ms.is_none() {
             match probe::probe_single_icmp_rtt(&iface, Duration::from_millis(300)) {
                 Ok(rtt) => rtt,
                 Err(_) => None,
             }
         } else {
-            ctrl.last_rtt_ms
+            None
         };
 
         let action = ctrl.step(ShaperSample {
