@@ -511,10 +511,13 @@ pub struct StateMachine {
     pub cellular_tier: CellularTier,
     pub wwan_signal: CellularSignal,
     pub wwan_heal_streak: u32,
+    pub wwan_heal_cycles: u32,
+    pub wwan_healthy_streak: u32,
     pub wwan_heal_count: u64,
     pub last_wwan_action_ms: u64,
     pub wwan_tier_entered_ms: u64,
     pub reconnected_at_only4g: bool,
+    pub skipped_reconnect_at_only4g: bool,
     pub has_taken_wwan_action: bool,
 }
 
@@ -536,10 +539,13 @@ impl StateMachine {
             cellular_tier: CellularTier::Auto5g,
             wwan_signal: CellularSignal::default(),
             wwan_heal_streak: 0,
+            wwan_heal_cycles: 0,
+            wwan_healthy_streak: 0,
             wwan_heal_count: 0,
             last_wwan_action_ms: 0,
             wwan_tier_entered_ms: 0,
             reconnected_at_only4g: false,
+            skipped_reconnect_at_only4g: false,
             has_taken_wwan_action: false,
         }
     }
@@ -560,7 +566,10 @@ impl StateMachine {
         self.last_wwan_action_ms = now_ms;
         self.has_taken_wwan_action = true;
         self.wwan_heal_streak = 0;
+        self.wwan_heal_cycles = 0;
+        self.wwan_healthy_streak = 0;
         self.reconnected_at_only4g = false;
+        self.skipped_reconnect_at_only4g = false;
     }
 
     /// Synchronize the initial cellular tier from ModemManager's live `current-modes`
@@ -840,7 +849,8 @@ impl StateMachine {
         // Head-to-head comparison: ONLY switch to WWAN if WWAN is actually clearly better!
         if self.wwan_is_worth_switching_to(wifi, wwan) {
             if wwan.warrants_wwan_heal(&self.cfg) {
-                self.wwan_heal_streak = self.wwan_heal_streak.saturating_add(1);
+                self.wwan_healthy_streak = 0;
+        self.wwan_heal_streak = self.wwan_heal_streak.saturating_add(1);
             } else {
                 self.wwan_heal_streak = 0;
             }
@@ -1023,12 +1033,34 @@ impl StateMachine {
             return WwanAction::None;
         }
 
+        // If a previously alive weak cell actually went hard-down after skipping ReconnectBearer,
+        // clear the skip flag so the dead bearer can be reconnected immediately after settle.
+        if wwan.is_hard_down() && self.skipped_reconnect_at_only4g {
+            self.reconnected_at_only4g = false;
+            self.skipped_reconnect_at_only4g = false;
+        }
+
         // Respect settle cooldown after a modem change so the radio has time to re-register.
+        // Back off progressively across repeated failed healing cycles so weak cells are not thrashed,
+        // while keeping dead links (`is_hard_down`) responsive within the normal settle window.
         if self.has_taken_wwan_action {
-            let cooldown = if self.reconnected_at_only4g {
-                self.cfg.wwan_cycle_backoff_ms
-            } else {
+            let cooldown = if wwan.is_hard_down() {
                 self.cfg.wwan_settle_ms
+            } else if self.reconnected_at_only4g {
+                let base = self.cfg.wwan_cycle_backoff_ms;
+                let cap = 600_000u64.max(base);
+                match self.wwan_heal_cycles {
+                    0 => base,
+                    1 => base.saturating_mul(3).min(cap),
+                    2 => base.saturating_mul(6).min(cap),
+                    _ => cap,
+                }
+            } else {
+                match self.wwan_heal_cycles {
+                    0 => self.cfg.wwan_settle_ms,
+                    1 => self.cfg.wwan_settle_ms.max(45_000),
+                    _ => self.cfg.wwan_settle_ms.max(90_000),
+                }
             };
             if now_ms.saturating_sub(self.last_wwan_action_ms) < cooldown {
                 return WwanAction::None;
@@ -1049,9 +1081,15 @@ impl StateMachine {
                 .is_severely_noisy(self.cfg.wwan_n1_escape_sinr_db);
 
         if !wwan.warrants_wwan_heal(&self.cfg) && !weak_5g_degraded && !noisy_n1_escape {
-            // WWAN is healthy on this tier!
+            // WWAN is healthy on this tier! Require consecutive clean ticks before clearing backoff
+            // so a flapping weak cell does not reset back to fast cycle-0 thrashing.
             self.wwan_heal_streak = 0;
-            self.reconnected_at_only4g = false;
+            self.wwan_healthy_streak = self.wwan_healthy_streak.saturating_add(1);
+            if self.wwan_healthy_streak >= 4 {
+                self.wwan_heal_cycles = 0;
+                self.reconnected_at_only4g = false;
+                self.skipped_reconnect_at_only4g = false;
+            }
 
             // If we have been stably running on 4G fallback for a long time (e.g. 15 min),
             // retry 5G once so we do not stay stuck on 4G forever after leaving a bad tower.
@@ -1074,6 +1112,7 @@ impl StateMachine {
             return WwanAction::None;
         }
 
+        self.wwan_healthy_streak = 0;
         self.wwan_heal_streak = self.wwan_heal_streak.saturating_add(1);
         let required = if wwan.is_hard_down() || (noisy_n1_escape && !wwan.warrants_wwan_heal(&self.cfg)) {
             2.min(self.cfg.wwan_heal_consecutive.max(1))
@@ -1129,17 +1168,35 @@ impl StateMachine {
             }
             CellularTier::Only4g if !self.reconnected_at_only4g => {
                 self.reconnected_at_only4g = true;
-                self.last_reason = format!(
-                    "wwan healing: reconnecting bearer on 4g-only ({})",
-                    summarize_probe(wwan)
-                );
-                WwanAction::ReconnectBearer
+                if self.wwan_heal_cycles == 0
+                    || wwan.is_hard_down()
+                    || wwan.loss_pct >= self.cfg.wwan_heal_loss_pct
+                    || wwan.dns == DnsStatus::Failed
+                {
+                    self.skipped_reconnect_at_only4g = false;
+                    self.last_reason = format!(
+                        "wwan healing: reconnecting bearer on 4g-only ({})",
+                        summarize_probe(wwan)
+                    );
+                    WwanAction::ReconnectBearer
+                } else {
+                    // Bearer is still passing ICMP/HTTP/DNS on a physically weak cell; enter cycle
+                    // backoff without tearing down active user connections.
+                    self.skipped_reconnect_at_only4g = true;
+                    self.last_reason = format!(
+                        "wwan healing: weak cell backoff on 4g-only ({})",
+                        summarize_probe(wwan)
+                    );
+                    WwanAction::None
+                }
             }
             CellularTier::Only4g => {
                 // Full cycle exhausted after backoff: cycle back to 5g-auto tirelessly.
                 self.cellular_tier = CellularTier::Auto5g;
                 self.wwan_tier_entered_ms = now_ms;
                 self.reconnected_at_only4g = false;
+                self.skipped_reconnect_at_only4g = false;
+                self.wwan_heal_cycles = self.wwan_heal_cycles.saturating_add(1);
                 self.last_reason = format!(
                     "wwan healing: cycling back to 5g-auto ({})",
                     summarize_probe(wwan)
@@ -1162,7 +1219,10 @@ impl StateMachine {
         self.last_wwan_action_ms = now_ms;
         self.has_taken_wwan_action = true;
         self.reconnected_at_only4g = false;
+        self.skipped_reconnect_at_only4g = false;
         self.wwan_heal_streak = 0;
+        self.wwan_heal_cycles = 0;
+        self.wwan_healthy_streak = 0;
         self.last_reason = "restored wwan to 5g-auto in background while on healthy wifi".to_string();
         WwanAction::SetTier(CellularTier::Auto5g)
     }
@@ -2135,6 +2195,168 @@ mod tests {
                 Some(150)
             ),
             None
+        );
+    }
+
+    #[test]
+    fn repeated_failed_healing_cycles_back_off_and_skip_disruptive_reconnect() {
+        let mut sm = StateMachine::new(Config::default());
+        let choppy_alive = ProbeResult {
+            loss_pct: 0.0,
+            median_rtt_ms: Some(45.0),
+            jitter_ms: Some(75.0),
+            http: HttpStatus::Ok,
+            dns: DnsStatus::Ok,
+            rssi_dbm: None,
+            rx_bytes_per_sec: None,
+            tx_bytes_per_sec: None,
+        };
+
+        let advance_3 = |sm: &mut StateMachine, start_ms: u64| -> WwanAction {
+            sm.step(TickInput { now_ms: start_ms, avail: wwan_only(), wifi: None, wwan: Some(choppy_alive.clone()) });
+            sm.step(TickInput { now_ms: start_ms + 3_000, avail: wwan_only(), wifi: None, wwan: Some(choppy_alive.clone()) });
+            sm.step(TickInput { now_ms: start_ms + 6_000, avail: wwan_only(), wifi: None, wwan: Some(choppy_alive.clone()) }).wwan_action
+        };
+
+        // Cycle 0: normal ladder (5g-auto -> 5g-no-n1 -> 4g-pref -> 4g-only -> ReconnectBearer -> 5g-auto after 60s).
+        assert_eq!(advance_3(&mut sm, 1_000), WwanAction::SetTier(CellularTier::NoN15g));
+        assert_eq!(advance_3(&mut sm, 28_000), WwanAction::SetTier(CellularTier::Prefer4g));
+        assert_eq!(advance_3(&mut sm, 55_000), WwanAction::SetTier(CellularTier::Only4g));
+        assert_eq!(advance_3(&mut sm, 82_000), WwanAction::ReconnectBearer);
+        assert_eq!(advance_3(&mut sm, 149_000), WwanAction::SetTier(CellularTier::Auto5g));
+        assert_eq!(sm.wwan_heal_cycles, 1);
+
+        // Cycle 1: 20s settle is NOT enough (requires 45s); after 45s escalates to 5g-no-n1.
+        assert_eq!(advance_3(&mut sm, 176_000), WwanAction::None);
+        assert_eq!(advance_3(&mut sm, 202_000), WwanAction::SetTier(CellularTier::NoN15g));
+        assert_eq!(advance_3(&mut sm, 255_000), WwanAction::SetTier(CellularTier::Prefer4g));
+        assert_eq!(advance_3(&mut sm, 308_000), WwanAction::SetTier(CellularTier::Only4g));
+
+        // On 4g-only in cycle 1 with alive bearer (0% loss, HTTP ok): skips ReconnectBearer and enters cycle backoff.
+        assert_eq!(advance_3(&mut sm, 361_000), WwanAction::None);
+        assert!(sm.reconnected_at_only4g);
+        assert_eq!(sm.wwan_heal_cycles, 1);
+
+        // Must hold cycle 1 backoff (>= 180s): 63s and 163s later must NOT cycle back yet.
+        assert_eq!(advance_3(&mut sm, 430_000), WwanAction::None);
+        assert_eq!(advance_3(&mut sm, 530_000), WwanAction::None);
+
+        // After >= 180s cycle backoff, cycles back to 5g-auto and increments cycle count to 2.
+        assert_eq!(advance_3(&mut sm, 555_000), WwanAction::SetTier(CellularTier::Auto5g));
+        assert_eq!(sm.wwan_heal_cycles, 2);
+
+        // Single healthy tick must NOT wipe backoff on a flapping weak cell.
+        sm.step(TickInput {
+            now_ms: 660_000,
+            avail: wwan_only(),
+            wifi: None,
+            wwan: Some(good_wwan(18.0)),
+        });
+        assert_eq!(sm.wwan_heal_cycles, 2);
+
+        // 4 consecutive healthy ticks reset wwan_heal_cycles back to 0.
+        for t in [668_000, 676_000, 684_000] {
+            sm.step(TickInput {
+                now_ms: t,
+                avail: wwan_only(),
+                wifi: None,
+                wwan: Some(good_wwan(18.0)),
+            });
+        }
+        assert_eq!(sm.wwan_heal_cycles, 0);
+    }
+
+    #[test]
+    fn hard_down_or_dns_failure_still_reconnects_during_weak_cell_backoff() {
+        let mut sm = StateMachine::new(Config::default());
+        sm.wwan_heal_cycles = 1;
+        sm.set_cellular_tier(CellularTier::Only4g, 1_000);
+        sm.wwan_heal_cycles = 1;
+
+        let choppy_alive = ProbeResult {
+            loss_pct: 0.0,
+            median_rtt_ms: Some(45.0),
+            jitter_ms: Some(75.0),
+            http: HttpStatus::Ok,
+            dns: DnsStatus::Ok,
+            rssi_dbm: None,
+            rx_bytes_per_sec: None,
+            tx_bytes_per_sec: None,
+        };
+
+        // At settle (46s), alive choppy bearer skips ReconnectBearer and enters cycle backoff.
+        for t in [47_000, 50_000, 53_000] {
+            assert_eq!(
+                sm.step(TickInput {
+                    now_ms: t,
+                    avail: wwan_only(),
+                    wifi: None,
+                    wwan: Some(choppy_alive.clone()),
+                })
+                .wwan_action,
+                WwanAction::None
+            );
+        }
+        assert!(sm.skipped_reconnect_at_only4g);
+
+        // If the link then goes hard down (100% loss), it bypasses the 180s backoff (only waits 20s settle)
+        // and reconnects the dead bearer immediately.
+        let hard_down = ProbeResult {
+            loss_pct: 100.0,
+            median_rtt_ms: None,
+            jitter_ms: None,
+            http: HttpStatus::Failed,
+            dns: DnsStatus::Failed,
+            rssi_dbm: None,
+            rx_bytes_per_sec: None,
+            tx_bytes_per_sec: None,
+        };
+        assert_eq!(
+            sm.step(TickInput {
+                now_ms: 75_000,
+                avail: wwan_only(),
+                wifi: None,
+                wwan: Some(hard_down.clone()),
+            })
+            .wwan_action,
+            WwanAction::None
+        );
+        assert_eq!(
+            sm.step(TickInput {
+                now_ms: 78_000,
+                avail: wwan_only(),
+                wifi: None,
+                wwan: Some(hard_down),
+            })
+            .wwan_action,
+            WwanAction::ReconnectBearer
+        );
+
+        // DNS failure with 0% loss on cycle 1 also triggers ReconnectBearer instead of skipping.
+        let mut sm_dns = StateMachine::new(Config::default());
+        sm_dns.set_cellular_tier(CellularTier::Only4g, 1_000);
+        sm_dns.wwan_heal_cycles = 1;
+        let dns_dead = ProbeResult {
+            loss_pct: 0.0,
+            median_rtt_ms: Some(25.0),
+            jitter_ms: Some(4.0),
+            http: HttpStatus::Ok,
+            dns: DnsStatus::Failed,
+            rssi_dbm: None,
+            rx_bytes_per_sec: None,
+            tx_bytes_per_sec: None,
+        };
+        assert_eq!(
+            sm_dns.step(TickInput { now_ms: 47_000, avail: wwan_only(), wifi: None, wwan: Some(dns_dead.clone()) }).wwan_action,
+            WwanAction::None
+        );
+        assert_eq!(
+            sm_dns.step(TickInput { now_ms: 50_000, avail: wwan_only(), wifi: None, wwan: Some(dns_dead.clone()) }).wwan_action,
+            WwanAction::None
+        );
+        assert_eq!(
+            sm_dns.step(TickInput { now_ms: 53_000, avail: wwan_only(), wifi: None, wwan: Some(dns_dead) }).wwan_action,
+            WwanAction::ReconnectBearer
         );
     }
 }

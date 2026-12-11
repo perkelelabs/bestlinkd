@@ -467,6 +467,7 @@ pub fn parse_mmcli_signal(
     let mut lte_snr: Option<f64> = None;
 
     let valid_rsrp = |v: f64| v > -150.0 && v < 0.0;
+    let valid_snr = |v: f64| v > -22.5 && v < 50.0;
 
     for line in output.lines() {
         let line = line.trim();
@@ -489,7 +490,11 @@ pub fn parse_mmcli_signal(
                     }
             }
             "modem.signal.5g.snr" => {
-                nr_snr = val.parse::<f64>().ok();
+                if let Ok(v) = val.parse::<f64>()
+                    && valid_snr(v)
+                {
+                    nr_snr = Some(v);
+                }
             }
             "modem.signal.lte.rsrp" => {
                 if let Ok(v) = val.parse::<f64>()
@@ -498,7 +503,11 @@ pub fn parse_mmcli_signal(
                     }
             }
             "modem.signal.lte.snr" => {
-                lte_snr = val.parse::<f64>().ok();
+                if let Ok(v) = val.parse::<f64>()
+                    && valid_snr(v)
+                {
+                    lte_snr = Some(v);
+                }
             }
             _ => {}
         }
@@ -657,6 +666,21 @@ modem.signal.5g.snr               : --
         assert_eq!(
             parse_mmcli_signal(lte_sample, Some("lte")),
             (Some(15), Some(-86.0), Some(14.0))
+        );
+    }
+
+    #[test]
+    fn filters_negative_23_snr_sentinel_even_with_valid_rsrp() {
+        let sentinel_sample = "\
+modem.signal.refresh.rate         : 15
+modem.signal.lte.rsrp             : -110.00
+modem.signal.lte.snr              : -23.00
+modem.signal.5g.rsrp              : -156.00
+modem.signal.5g.snr               : -23.00
+";
+        assert_eq!(
+            parse_mmcli_signal(sentinel_sample, Some("lte+5gnr")),
+            (Some(15), Some(-110.0), None)
         );
     }
 

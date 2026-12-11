@@ -67,7 +67,7 @@ impl Default for ProbeConfig {
             http_timeout: Duration::from_millis(1200),
             check_http: true,
             dns_count: 2,
-            dns_timeout: Duration::from_millis(600),
+            dns_timeout: Duration::from_millis(1000),
             check_dns: true,
         }
     }

@@ -140,6 +140,8 @@ pub struct ShaperController {
     applied_ul_kbps: u32,
     pub baseline_rtt_ms: Option<f64>,
     pub last_rtt_ms: Option<f64>,
+    prev_measured_rtt_ms: Option<f64>,
+    rtt_var_ms: f64,
     last_cut_ms: Option<u64>,
     last_ramp_ms: Option<u64>,
     last_bloat_ms: Option<u64>,
@@ -162,6 +164,8 @@ impl ShaperController {
             applied_ul_kbps: ul,
             baseline_rtt_ms: None,
             last_rtt_ms: None,
+            prev_measured_rtt_ms: None,
+            rtt_var_ms: 0.0,
             last_cut_ms: None,
             last_ramp_ms: None,
             last_bloat_ms: None,
@@ -171,6 +175,15 @@ impl ShaperController {
             cuts: 0,
             ramps: 0,
         }
+    }
+
+    /// Jitter-adapted delay threshold above baseline (ms) that triggers mild bloat confirmation.
+    pub fn effective_delay_threshold_ms(&self) -> f64 {
+        self.cfg.delay_threshold_ms + (self.rtt_var_ms * 1.5).min(24.0)
+    }
+
+    fn effective_severe_threshold_ms(&self) -> f64 {
+        self.cfg.severe_delay_threshold_ms + (self.rtt_var_ms * 2.0).min(32.0)
     }
 
     /// Classify whether RX and TX are carrying real payload load rather than reverse TCP ACKs.
@@ -205,12 +218,29 @@ impl ShaperController {
                 Some(base) if !loaded => base + 0.05 * (rtt - base),
                 Some(base) => base + 0.005 * (rtt - base),
             });
+            // Learn radio jitter variance ONLY from unloaded or genuinely clean samples so
+            // load-induced TCP sawtooth bufferbloat can never create a positive feedback loop.
+            let is_clean_for_var = !loaded
+                || self
+                    .baseline_rtt_ms
+                    .is_some_and(|base| (rtt - base) <= self.cfg.clean_threshold_ms);
+            if is_clean_for_var {
+                if let Some(pr) = self.prev_measured_rtt_ms {
+                    let diff = (rtt - pr).abs().min(20.0);
+                    self.rtt_var_ms =
+                        (self.rtt_var_ms + 0.15 * (diff - self.rtt_var_ms)).clamp(0.0, 16.0);
+                }
+                self.prev_measured_rtt_ms = Some(rtt);
+            }
         } else if loaded && sample.rtt_ms.is_none() {
             self.last_rtt_ms = None;
         }
 
         if !loaded {
             self.bloat_streak = 0;
+            if sample.rtt_ms.is_none() {
+                self.rtt_var_ms *= 0.98;
+            }
             self.ema_rx_mbps *= 0.5;
             if self.ema_rx_mbps < 0.1 {
                 self.ema_rx_mbps = 0.0;
@@ -230,20 +260,20 @@ impl ShaperController {
         let alpha_tx = if sample.tx_mbps > self.ema_tx_mbps { 0.50 } else { 0.45 };
         self.ema_tx_mbps += alpha_tx * (sample.tx_mbps - self.ema_tx_mbps);
 
+        let eff_delay = self.effective_delay_threshold_ms();
+        let eff_severe = self.effective_severe_threshold_ms();
         let (bloated, severe_bloat) = match (sample.rtt_ms, self.baseline_rtt_ms) {
             // Single ICMP timeout increments bloat streak; two consecutive timeouts confirm and cut.
             (None, _) => (true, false),
             (Some(rtt), Some(base)) => {
                 let d = rtt - base;
-                (
-                    d >= self.cfg.delay_threshold_ms,
-                    d >= self.cfg.severe_delay_threshold_ms,
-                )
+                (d >= eff_delay, d >= eff_severe)
             }
             (Some(_), None) => (false, false),
         };
 
         if bloated {
+            self.rtt_var_ms *= 0.99;
             self.last_bloat_ms = Some(sample.now_ms);
             if severe_bloat {
                 self.bloat_streak = self.cfg.bloat_confirm_samples;
@@ -950,5 +980,59 @@ mod tests {
         assert_eq!(ShaperMode::parse("auto"), Some(ShaperMode::On));
         assert_eq!(ShaperMode::parse("off"), Some(ShaperMode::Off));
         assert_eq!(ShaperMode::parse("bogus"), None);
+    }
+
+    #[test]
+    fn jittery_weak_cellular_adapts_bloat_threshold_instead_of_crushing_rate() {
+        let mut ctrl = ShaperController::new(ShaperConfig::default());
+        ctrl.step(ShaperSample {
+            now_ms: 0,
+            rtt_ms: Some(20.0),
+            rx_mbps: 0.0,
+            tx_mbps: 0.0,
+        });
+
+        // Alternating 18-35 ms unloaded/clean radio jitter adapts effective threshold upward.
+        for i in 1..=16 {
+            let rtt = if i % 2 == 1 { 35.0 } else { 18.0 };
+            ctrl.step(ShaperSample {
+                now_ms: i * 300,
+                rtt_ms: Some(rtt),
+                rx_mbps: 0.2,
+                tx_mbps: 0.1,
+            });
+        }
+        assert!(
+            ctrl.effective_delay_threshold_ms() > 45.0,
+            "expected adapted threshold > 45 ms, got {}",
+            ctrl.effective_delay_threshold_ms()
+        );
+        assert_eq!(ctrl.cuts, 0);
+
+        // Two 60 ms jitter samples stay within adapted threshold (~40 ms delta < ~51 ms) -> no false cuts.
+        ctrl.step(ShaperSample {
+            now_ms: 5_100,
+            rtt_ms: Some(60.0),
+            rx_mbps: 20.0,
+            tx_mbps: 15.0,
+        });
+        ctrl.step(ShaperSample {
+            now_ms: 5_400,
+            rtt_ms: Some(60.0),
+            rx_mbps: 20.0,
+            tx_mbps: 15.0,
+        });
+        assert_eq!(ctrl.cuts, 0);
+        assert!(ctrl.ul_kbps >= ctrl.cfg.base_ul_kbps);
+
+        // Genuine 130 ms bufferbloat spike still cuts cleanly.
+        let a = ctrl.step(ShaperSample {
+            now_ms: 5_800,
+            rtt_ms: Some(130.0),
+            rx_mbps: 20.0,
+            tx_mbps: 15.0,
+        });
+        assert!(matches!(a, ShaperAction::SetRates { dl_kbps, ul_kbps } if dl_kbps < 200_000 && ul_kbps < 80_000));
+        assert_eq!(ctrl.cuts, 1);
     }
 }

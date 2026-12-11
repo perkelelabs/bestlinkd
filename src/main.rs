@@ -648,7 +648,7 @@ fn run_shaper_loop(shared: Arc<(Mutex<SharedState>, Condvar)>, has_net_admin: bo
                         ul_kbps: ctrl.ul_kbps,
                         max_dl_kbps: ctrl.cfg.max_dl_kbps,
                         max_ul_kbps: ctrl.cfg.max_ul_kbps,
-                        delay_threshold_ms: ctrl.cfg.delay_threshold_ms,
+                        delay_threshold_ms: ctrl.effective_delay_threshold_ms(),
                         baseline_rtt_ms: ctrl.baseline_rtt_ms,
                         last_rtt_ms: ctrl.last_rtt_ms,
                         cuts: ctrl.cuts,
@@ -714,7 +714,7 @@ fn run_shaper_loop(shared: Arc<(Mutex<SharedState>, Condvar)>, has_net_admin: bo
             g.shaper.ul_kbps = ctrl.ul_kbps;
             g.shaper.max_dl_kbps = ctrl.cfg.max_dl_kbps;
             g.shaper.max_ul_kbps = ctrl.cfg.max_ul_kbps;
-            g.shaper.delay_threshold_ms = ctrl.cfg.delay_threshold_ms;
+            g.shaper.delay_threshold_ms = ctrl.effective_delay_threshold_ms();
             g.shaper.baseline_rtt_ms = ctrl.baseline_rtt_ms;
             g.shaper.last_rtt_ms = ctrl.last_rtt_ms;
             g.shaper.cuts = ctrl.cuts;
