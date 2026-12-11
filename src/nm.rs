@@ -17,6 +17,8 @@ pub struct NmDevice {
     pub connection: String,
     /// Current kernel IPv4 default route metric (if present in `/proc/net/route`).
     pub route_metric: Option<u32>,
+    /// Current kernel IPv6 default route metric (if present in `/proc/net/ipv6_route`).
+    pub route_metric_v6: Option<u32>,
 }
 
 /// Snapshot of active Wi-Fi and WWAN uplinks on the host.
@@ -56,43 +58,95 @@ pub fn discover_uplinks() -> io::Result<UplinkSnapshot> {
     }
 
     let metrics = read_default_route_metrics().unwrap_or_default();
+    let metrics_v6 = read_default_ipv6_route_metrics().unwrap_or_default();
     Ok(parse_nmcli_device_show(
         &String::from_utf8_lossy(&out.stdout),
         &metrics,
+        &metrics_v6,
     ))
 }
 
-/// Apply runtime-only metric and DNS priority to the Wi-Fi device via NetworkManager.
+/// Apply runtime-only metric, DNS priority, and optional IPv6 default-route suppression
+/// to the Wi-Fi device via NetworkManager.
 ///
 /// Important: We ONLY ever call `nmcli device modify` on the Wi-Fi device, never on
 /// the WWAN/GSM device (`wwan0mbim0`), because NM's `Reapply` on static MBIM bearers
 /// can drop the WWAN IPv4 address.
-pub fn apply_wifi_steering(wifi_nm_device: &str, route_metric: u32, dns_priority: i32) -> io::Result<()> {
+pub fn apply_wifi_steering(
+    wifi_nm_device: &str,
+    route_metric: u32,
+    dns_priority: i32,
+    ipv6_never_default: Option<bool>,
+) -> io::Result<bool> {
     let metric_s = route_metric.to_string();
     let dns_s = dns_priority.to_string();
-    let out = Command::new("nmcli")
-        .args([
-            "device",
-            "modify",
-            wifi_nm_device,
-            "ipv4.route-metric",
-            &metric_s,
-            "ipv6.route-metric",
-            &metric_s,
-            "ipv4.dns-priority",
-            &dns_s,
-            "ipv6.dns-priority",
-            &dns_s,
-        ])
-        .output()?;
+    let base_args = [
+        "device",
+        "modify",
+        wifi_nm_device,
+        "ipv4.route-metric",
+        &metric_s,
+        "ipv6.route-metric",
+        &metric_s,
+        "ipv4.dns-priority",
+        &dns_s,
+        "ipv6.dns-priority",
+        &dns_s,
+    ];
 
-    if !out.status.success() {
+    let mut args: Vec<&str> = base_args.to_vec();
+    if let Some(never_def) = ipv6_never_default {
+        args.push("ipv6.never-default");
+        args.push(if never_def { "yes" } else { "no" });
+    }
+
+    let out = Command::new("nmcli").args(&args).output()?;
+    if out.status.success() {
+        return Ok(ipv6_never_default.is_some());
+    }
+
+    // Some Wi-Fi profiles have `ipv6.method=disabled` which may reject `ipv6.never-default`;
+    // retry with base steering args so IPv4 steering still succeeds, and report `false` so
+    // the caller does not falsely record the IPv6 setting as applied.
+    if ipv6_never_default.is_some() {
+        let retry = Command::new("nmcli").args(base_args).output()?;
+        if retry.status.success() {
+            return Ok(false);
+        }
         return Err(io::Error::other(format!(
             "nmcli device modify {wifi_nm_device} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&retry.stderr).trim()
         )));
     }
-    Ok(())
+
+    Err(io::Error::other(format!(
+        "nmcli device modify {wifi_nm_device} failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    )))
+}
+
+/// Restore only `ipv6.never-default=no` on a Wi-Fi device (used on clean daemon shutdown).
+pub fn restore_wifi_ipv6_default(wifi_nm_device: &str) -> io::Result<()> {
+    let out = Command::new("nmcli")
+        .args(["device", "modify", wifi_nm_device, "ipv6.never-default", "no"])
+        .output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "nmcli device modify {wifi_nm_device} ipv6.never-default no failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )))
+    }
+}
+
+/// Ask NetworkManager asynchronously to refresh its connectivity check so stale +20000 penalties clear promptly.
+pub fn trigger_nm_connectivity_check() {
+    std::thread::spawn(|| {
+        let _ = Command::new("nmcli")
+            .args(["networking", "connectivity", "check"])
+            .status();
+    });
 }
 
 /// Switch cellular allowed/preferred radio modes (and `ngran-1` band mask) via ModemManager (`mmcli`).
@@ -285,10 +339,108 @@ pub fn parse_proc_net_route_metrics(content: &str) -> HashMap<String, u32> {
     map
 }
 
+/// Read live IPv6 default route metrics per interface from `ip -6 route show table main default`,
+/// falling back to `/proc/net/ipv6_route` if `ip` is unavailable.
+pub fn read_default_ipv6_route_metrics() -> io::Result<HashMap<String, u32>> {
+    if let Ok(out) = Command::new("ip")
+        .args(["-6", "route", "show", "table", "main", "default"])
+        .output()
+        && out.status.success()
+    {
+        return Ok(parse_ip6_default_routes(&String::from_utf8_lossy(&out.stdout)));
+    }
+    let content = std::fs::read_to_string("/proc/net/ipv6_route")?;
+    Ok(parse_proc_net_ipv6_route_metrics(&content))
+}
+
+/// Pure parser for `ip -6 route show table main default` output.
+pub fn parse_ip6_default_routes(output: &str) -> HashMap<String, u32> {
+    let mut map = HashMap::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if !line.starts_with("default ") {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.iter().any(|&t| t == "from") {
+            continue;
+        }
+        let mut dev: Option<&str> = None;
+        let mut metric: u32 = 1024;
+        let mut i = 1;
+        while i < tokens.len() {
+            match tokens[i] {
+                "dev" if i + 1 < tokens.len() => {
+                    dev = Some(tokens[i + 1]);
+                    i += 2;
+                }
+                "metric" if i + 1 < tokens.len() => {
+                    if let Ok(m) = tokens[i + 1].parse::<u32>() {
+                        metric = m;
+                    }
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+        let Some(iface) = dev else {
+            continue;
+        };
+        if iface == "lo" {
+            continue;
+        }
+        map.entry(iface.to_string())
+            .and_modify(|cur: &mut u32| {
+                if metric < *cur {
+                    *cur = metric;
+                }
+            })
+            .or_insert(metric);
+    }
+    map
+}
+
+/// Pure parser for `/proc/net/ipv6_route` default routes (`::/0` without source prefix, up, non-reject, non-loopback).
+pub fn parse_proc_net_ipv6_route_metrics(content: &str) -> HashMap<String, u32> {
+    let mut map = HashMap::new();
+    for line in content.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 10 {
+            continue;
+        }
+        let dest = cols[0];
+        let plen = cols[1];
+        let src_plen = cols[3];
+        let metric = u32::from_str_radix(cols[5], 16).ok();
+        let flags = u32::from_str_radix(cols[8], 16).unwrap_or(0);
+        let iface = cols[9];
+
+        // RTF_UP = 0x1, RTF_REJECT = 0x0200
+        if dest == "00000000000000000000000000000000"
+            && plen == "00"
+            && src_plen == "00"
+            && iface != "lo"
+            && (flags & 0x1) != 0
+            && (flags & 0x0000_0200) == 0
+            && let Some(m) = metric
+        {
+            map.entry(iface.to_string())
+                .and_modify(|cur: &mut u32| {
+                    if m < *cur {
+                        *cur = m;
+                    }
+                })
+                .or_insert(m);
+        }
+    }
+    map
+}
+
 /// Pure parser for `nmcli -t -f ... device show` output.
 pub fn parse_nmcli_device_show(
     output: &str,
     default_metrics: &HashMap<String, u32>,
+    default_metrics_v6: &HashMap<String, u32>,
 ) -> UplinkSnapshot {
     let mut snap = UplinkSnapshot::default();
 
@@ -322,12 +474,14 @@ pub fn parse_nmcli_device_show(
         }
 
         let metric = default_metrics.get(&ip_iface).copied();
+        let metric_v6 = default_metrics_v6.get(&ip_iface).copied();
         let dev = NmDevice {
             nm_device,
             ip_iface,
             dev_type: dev_type.clone(),
             connection,
             route_metric: metric,
+            route_metric_v6: metric_v6,
         };
 
         if dev_type == "wifi" && snap.wifi.is_none() {
@@ -553,6 +707,33 @@ wlp0s20f3\t0009A8C0\t00000000\t0001\t0\t0\t500\t00FFFFFF\t0\t0\t0
     }
 
     #[test]
+    fn parses_ip6_default_routes_main_table() {
+        let sample = "\
+default via fe80::2297:27ff:fe2f:b1f dev wlp0s20f3 proto ra metric 20900 pref medium
+default from 2001:999:5030::/64 via fe80::1 dev wlp0s20f3 metric 100
+unreachable default dev lo metric 4294967295
+";
+        let m = parse_ip6_default_routes(sample);
+        assert_eq!(m.get("wlp0s20f3"), Some(&20900));
+        assert_eq!(m.get("lo"), None);
+        assert_eq!(m.len(), 1);
+    }
+
+    #[test]
+    fn parses_proc_net_ipv6_route_default_metrics() {
+        let sample = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200 lo
+20010999503011b00000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000384 00000003 00000000 00000001 wlp0s20f3
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe80000000000000229727fffe2f0b1f 000051a4 00000027 00000000 00000003 wlp0s20f3
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200 lo
+";
+        let m = parse_proc_net_ipv6_route_metrics(sample);
+        assert_eq!(m.get("wlp0s20f3"), Some(&20900));
+        assert_eq!(m.get("lo"), None);
+        assert_eq!(m.len(), 1);
+    }
+
+    #[test]
     fn parses_nmcli_device_show_wifi_and_wwan() {
         let sample = "\
 GENERAL.DEVICE:wwan0mbim0
@@ -576,19 +757,23 @@ GENERAL.IP-IFACE:wlp0s20f3
         let mut metrics = HashMap::new();
         metrics.insert("wwan0".to_string(), 700);
         metrics.insert("wlp0s20f3".to_string(), 500);
+        let mut metrics_v6 = HashMap::new();
+        metrics_v6.insert("wlp0s20f3".to_string(), 20900);
 
-        let snap = parse_nmcli_device_show(sample, &metrics);
+        let snap = parse_nmcli_device_show(sample, &metrics, &metrics_v6);
         let wifi = snap.wifi.unwrap();
         assert_eq!(wifi.nm_device, "wlp0s20f3");
         assert_eq!(wifi.ip_iface, "wlp0s20f3");
         assert_eq!(wifi.connection, "powerfamily_5g");
         assert_eq!(wifi.route_metric, Some(500));
+        assert_eq!(wifi.route_metric_v6, Some(20900));
 
         let wwan = snap.wwan.unwrap();
         assert_eq!(wwan.nm_device, "wwan0mbim0");
         assert_eq!(wwan.ip_iface, "wwan0");
         assert_eq!(wwan.connection, "Telia 5G");
         assert_eq!(wwan.route_metric, Some(700));
+        assert_eq!(wwan.route_metric_v6, None);
     }
 
     #[test]

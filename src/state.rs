@@ -488,6 +488,14 @@ pub struct Decision {
     pub next_probe: ProbePlan,
 }
 
+/// Desired Wi-Fi NetworkManager runtime steering action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WifiSteeringPlan {
+    pub metric: u32,
+    pub dns_priority: i32,
+    pub ipv6_never_default: Option<bool>,
+}
+
 /// Pure, hardware-free steering + WWAN self-healing state machine.
 #[derive(Debug, Clone)]
 pub struct StateMachine {
@@ -623,21 +631,72 @@ impl StateMachine {
 
     /// Decide whether Wi-Fi runtime steering should be applied via NetworkManager.
     ///
-    /// Returns `None` unless BOTH Wi-Fi and WWAN have live IPv4 default routes (`route_metric`),
-    /// preventing repeated `nmcli device modify` calls when Wi-Fi is in Hotspot (`shared`) or
-    /// LAN-only mode without a default route.
+    /// Returns `None` unless Wi-Fi has a live IPv4 default route (`route_metric`), preventing
+    /// repeated `nmcli device modify` calls when Wi-Fi is in Hotspot (`shared`) or LAN-only mode.
+    /// Also suppresses Wi-Fi IPv6 default routes (`ipv6.never-default=yes`) while steering onto an
+    /// IPv4-only WWAN uplink, and tolerates NetworkManager's +20000 connectivity-check penalty so
+    /// we do not spam `nmcli device modify` every tick.
+    #[allow(clippy::too_many_arguments)]
     pub fn compute_desired_wifi_steering(
         target: Option<Link>,
         wifi_metric: Option<u32>,
+        wifi_metric_v6: Option<u32>,
         wwan_metric: Option<u32>,
+        wwan_metric_v6: Option<u32>,
         switched: bool,
+        applied_wifi_metric: Option<u32>,
         applied_wifi_dns: Option<i32>,
-    ) -> Option<(u32, i32)> {
-        let (target, wifi_m, wwan_m) = (target?, wifi_metric?, wwan_metric?);
-        let (metric, dns_prio) = Self::compute_wifi_steering(target, wwan_m);
-        let satisfied = Self::steering_already_satisfied(target, Some(wifi_m), wwan_m);
-        if switched || !satisfied || applied_wifi_dns != Some(dns_prio) {
-            Some((metric, dns_prio))
+        applied_wifi_v6_never_default: Option<bool>,
+    ) -> Option<WifiSteeringPlan> {
+        let target = target?;
+        let wifi_m = wifi_metric?;
+
+        let Some(wwan_m) = wwan_metric else {
+            if applied_wifi_v6_never_default == Some(true) || applied_wifi_dns == Some(150) {
+                return Some(WifiSteeringPlan {
+                    metric: 500,
+                    dns_priority: 50,
+                    ipv6_never_default: if applied_wifi_v6_never_default == Some(true) {
+                        Some(false)
+                    } else {
+                        None
+                    },
+                });
+            }
+            return None;
+        };
+
+        let base_wwan_m = if wwan_m >= 20_000 { wwan_m - 20_000 } else { wwan_m };
+        let (metric, dns_prio) = Self::compute_wifi_steering(target, base_wwan_m);
+        let desired_v6_never_default = if target == Link::Wwan
+            && wwan_metric_v6.is_none()
+            && (wifi_metric_v6.is_some() || applied_wifi_v6_never_default == Some(true))
+        {
+            Some(true)
+        } else if applied_wifi_v6_never_default == Some(true) {
+            Some(false)
+        } else {
+            None
+        };
+
+        let v4_order_ok = Self::steering_already_satisfied(target, Some(wifi_m), wwan_m);
+        let nm_penalized_same_metric = wifi_m >= 20_000
+            && wifi_m.saturating_sub(20_000) == metric
+            && applied_wifi_metric == Some(metric);
+        let v4_ok = v4_order_ok || nm_penalized_same_metric;
+        let dns_ok = applied_wifi_dns == Some(dns_prio);
+        let v6_ok = match desired_v6_never_default {
+            Some(true) => applied_wifi_v6_never_default == Some(true),
+            Some(false) => applied_wifi_v6_never_default == Some(false),
+            None => true,
+        };
+
+        if switched || !v4_ok || !dns_ok || !v6_ok {
+            Some(WifiSteeringPlan {
+                metric,
+                dns_priority: dns_prio,
+                ipv6_never_default: desired_v6_never_default,
+            })
         } else {
             None
         }
@@ -2157,9 +2216,13 @@ mod tests {
             StateMachine::compute_desired_wifi_steering(
                 Some(Link::Wwan),
                 None,
+                None,
                 Some(700),
+                None,
                 false,
-                None
+                None,
+                None,
+                None,
             ),
             None
         );
@@ -2168,9 +2231,13 @@ mod tests {
             StateMachine::compute_desired_wifi_steering(
                 Some(Link::Wwan),
                 None,
+                None,
                 Some(700),
+                None,
                 true,
-                None
+                None,
+                None,
+                None,
             ),
             None
         );
@@ -2179,22 +2246,211 @@ mod tests {
             StateMachine::compute_desired_wifi_steering(
                 Some(Link::Wwan),
                 Some(600),
+                None,
                 Some(700),
+                None,
                 false,
-                None
+                None,
+                None,
+                None,
             ),
-            Some((900, 150))
+            Some(WifiSteeringPlan {
+                metric: 900,
+                dns_priority: 150,
+                ipv6_never_default: None,
+            })
         );
         // Already satisfied with matching DNS priority -> no reapply needed.
         assert_eq!(
             StateMachine::compute_desired_wifi_steering(
                 Some(Link::Wwan),
                 Some(900),
+                None,
                 Some(700),
+                None,
                 false,
-                Some(150)
+                Some(900),
+                Some(150),
+                None,
             ),
             None
+        );
+    }
+
+    #[test]
+    fn wwan_steering_suppresses_wifi_ipv6_when_wwan_is_ipv4_only_and_restores_on_wifi() {
+        // Steering to IPv4-only WWAN while Wi-Fi has an IPv6 default route must suppress Wi-Fi IPv6.
+        assert_eq!(
+            StateMachine::compute_desired_wifi_steering(
+                Some(Link::Wwan),
+                Some(500),
+                Some(600),
+                Some(700),
+                None,
+                true,
+                Some(500),
+                Some(50),
+                None,
+            ),
+            Some(WifiSteeringPlan {
+                metric: 900,
+                dns_priority: 150,
+                ipv6_never_default: Some(true),
+            })
+        );
+
+        // Once Wi-Fi IPv6 route is gone and applied state matches, no reapply is needed.
+        assert_eq!(
+            StateMachine::compute_desired_wifi_steering(
+                Some(Link::Wwan),
+                Some(900),
+                None,
+                Some(700),
+                None,
+                false,
+                Some(900),
+                Some(150),
+                Some(true),
+            ),
+            None
+        );
+
+        // Once ipv6.never-default=yes has been applied, do not spam nmcli every tick if a kernel
+        // RA or VPN IPv6 default route temporarily lingers.
+        assert_eq!(
+            StateMachine::compute_desired_wifi_steering(
+                Some(Link::Wwan),
+                Some(900),
+                Some(20900),
+                Some(700),
+                None,
+                false,
+                Some(900),
+                Some(150),
+                Some(true),
+            ),
+            None
+        );
+
+        // If WWAN disappears mid-reconnect even while target is still Wwan, restore Wi-Fi IPv6 & DNS.
+        assert_eq!(
+            StateMachine::compute_desired_wifi_steering(
+                Some(Link::Wwan),
+                Some(900),
+                None,
+                None,
+                None,
+                false,
+                Some(900),
+                Some(150),
+                Some(true),
+            ),
+            Some(WifiSteeringPlan {
+                metric: 500,
+                dns_priority: 50,
+                ipv6_never_default: Some(false),
+            })
+        );
+
+        // Returning to Wi-Fi restores Wi-Fi IPv6 default route (`ipv6.never-default=no`).
+        assert_eq!(
+            StateMachine::compute_desired_wifi_steering(
+                Some(Link::Wifi),
+                Some(900),
+                None,
+                Some(700),
+                None,
+                true,
+                Some(900),
+                Some(150),
+                Some(true),
+            ),
+            Some(WifiSteeringPlan {
+                metric: 500,
+                dns_priority: 50,
+                ipv6_never_default: Some(false),
+            })
+        );
+
+        // If WWAN disconnects while Wi-Fi IPv6 was suppressed, restore Wi-Fi IPv6 & DNS cleanly.
+        assert_eq!(
+            StateMachine::compute_desired_wifi_steering(
+                Some(Link::Wifi),
+                Some(900),
+                None,
+                None,
+                None,
+                false,
+                Some(900),
+                Some(150),
+                Some(true),
+            ),
+            Some(WifiSteeringPlan {
+                metric: 500,
+                dns_priority: 50,
+                ipv6_never_default: Some(false),
+            })
+        );
+
+        // When WWAN itself has IPv6, leave Wi-Fi `ipv6.never-default` alone (None).
+        assert_eq!(
+            StateMachine::compute_desired_wifi_steering(
+                Some(Link::Wwan),
+                Some(500),
+                Some(600),
+                Some(700),
+                Some(700),
+                true,
+                Some(500),
+                Some(50),
+                None,
+            ),
+            Some(WifiSteeringPlan {
+                metric: 900,
+                dns_priority: 150,
+                ipv6_never_default: None,
+            })
+        );
+    }
+
+    #[test]
+    fn nm_20000_connectivity_penalty_does_not_cause_nmcli_reapply_spam() {
+        // NM added +20000 connectivity penalty to our already-applied metric 500 -> kernel shows 20500.
+        // Must NOT keep calling `nmcli device modify` every tick.
+        assert_eq!(
+            StateMachine::compute_desired_wifi_steering(
+                Some(Link::Wifi),
+                Some(20500),
+                Some(20500),
+                Some(700),
+                None,
+                false,
+                Some(500),
+                Some(50),
+                Some(false),
+            ),
+            None
+        );
+
+        // If WWAN itself has a +20000 penalty (20700), strip the penalty before computing Wi-Fi's metric
+        // so we never push 20900 onto Wi-Fi.
+        assert_eq!(
+            StateMachine::compute_desired_wifi_steering(
+                Some(Link::Wwan),
+                Some(500),
+                Some(500),
+                Some(20700),
+                None,
+                true,
+                Some(500),
+                Some(50),
+                None,
+            ),
+            Some(WifiSteeringPlan {
+                metric: 900,
+                dns_priority: 150,
+                ipv6_never_default: Some(true),
+            })
         );
     }
 

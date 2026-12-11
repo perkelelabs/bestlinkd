@@ -35,6 +35,8 @@ struct SharedState {
     shaper: ShaperStatus,
     applied_wifi_metric: Option<u32>,
     applied_wifi_dns: Option<i32>,
+    applied_wifi_v6_never_default: Option<bool>,
+    applied_wifi_conn: Option<String>,
     pending_manual_tier: Option<CellularTier>,
     dry_run: bool,
     started_at: Instant,
@@ -280,6 +282,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             shaper: ShaperStatus::default(),
             applied_wifi_metric: None,
             applied_wifi_dns: None,
+            applied_wifi_v6_never_default: None,
+            applied_wifi_conn: None,
             pending_manual_tier: None,
             dry_run,
             started_at: Instant::now(),
@@ -469,24 +473,30 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             });
             guard.uplinks = uplinks.clone();
 
-            let steering = match (dec.target_link, &uplinks.wifi, &uplinks.wwan) {
-                (Some(target), Some(wifi_dev), Some(wwan_dev))
-                    if wifi_dev.route_metric.is_some() && wwan_dev.route_metric.is_some() =>
-                {
-                    StateMachine::compute_desired_wifi_steering(
-                        Some(target),
-                        wifi_dev.route_metric,
-                        wwan_dev.route_metric,
-                        dec.switched,
-                        guard.applied_wifi_dns,
-                    )
-                    .map(|(metric, dns_prio)| (wifi_dev.nm_device.clone(), metric, dns_prio))
-                }
-                _ => {
-                    guard.applied_wifi_metric = None;
-                    guard.applied_wifi_dns = None;
-                    None
-                }
+            if let Some(ref wifi_dev) = uplinks.wifi
+                && guard.applied_wifi_conn.as_deref() != Some(wifi_dev.connection.as_str())
+            {
+                guard.applied_wifi_metric = None;
+                guard.applied_wifi_dns = None;
+                guard.applied_wifi_v6_never_default = None;
+                guard.applied_wifi_conn = Some(wifi_dev.connection.clone());
+            }
+
+            let steering = if let Some(ref wifi_dev) = uplinks.wifi {
+                StateMachine::compute_desired_wifi_steering(
+                    dec.target_link,
+                    wifi_dev.route_metric,
+                    wifi_dev.route_metric_v6,
+                    uplinks.wwan.as_ref().and_then(|d| d.route_metric),
+                    uplinks.wwan.as_ref().and_then(|d| d.route_metric_v6),
+                    dec.switched,
+                    guard.applied_wifi_metric,
+                    guard.applied_wifi_dns,
+                    guard.applied_wifi_v6_never_default,
+                )
+                .map(|plan| (wifi_dev.nm_device.clone(), plan))
+            } else {
+                None
             };
             let wwan_conn = uplinks.wwan.as_ref().map(|d| d.connection.clone());
             (dec, steering, wwan_conn)
@@ -504,29 +514,60 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             }
         }
 
-        if let Some((wifi_nm_dev, metric, dns_prio)) = desired_steering {
+        if let Some((wifi_nm_dev, plan)) = desired_steering {
+            let v6_note = match plan.ipv6_never_default {
+                Some(true) => ", ipv6-never-default=yes",
+                Some(false) => ", ipv6-never-default=no",
+                None => "",
+            };
             if dry_run {
                 eprintln!(
-                    "[bestlinkd] [dry-run] would steer {wifi_nm_dev}: metric={metric}, dns-priority={dns_prio}"
+                    "[bestlinkd] [dry-run] would steer {wifi_nm_dev}: metric={}, dns-priority={}{v6_note}",
+                    plan.metric, plan.dns_priority
                 );
                 let mut guard = shared.0.lock().unwrap();
-                guard.applied_wifi_metric = Some(metric);
-                guard.applied_wifi_dns = Some(dns_prio);
+                guard.applied_wifi_metric = Some(plan.metric);
+                guard.applied_wifi_dns = Some(plan.dns_priority);
+                if let Some(v6) = plan.ipv6_never_default {
+                    guard.applied_wifi_v6_never_default = Some(v6);
+                }
             } else {
-                match nm::apply_wifi_steering(&wifi_nm_dev, metric, dns_prio) {
-                    Ok(()) => {
+                match nm::apply_wifi_steering(
+                    &wifi_nm_dev,
+                    plan.metric,
+                    plan.dns_priority,
+                    plan.ipv6_never_default,
+                ) {
+                    Ok(v6_applied) => {
+                        let applied_v6_note = if v6_applied { v6_note } else { "" };
                         eprintln!(
-                            "[bestlinkd] applied {wifi_nm_dev}: metric={metric}, dns-priority={dns_prio}"
+                            "[bestlinkd] applied {wifi_nm_dev}: metric={}, dns-priority={}{applied_v6_note}",
+                            plan.metric, plan.dns_priority
                         );
                         let mut guard = shared.0.lock().unwrap();
-                        guard.applied_wifi_metric = Some(metric);
-                        guard.applied_wifi_dns = Some(dns_prio);
+                        guard.applied_wifi_metric = Some(plan.metric);
+                        guard.applied_wifi_dns = Some(plan.dns_priority);
+                        if v6_applied && let Some(v6) = plan.ipv6_never_default {
+                            guard.applied_wifi_v6_never_default = Some(v6);
+                        }
                     }
                     Err(e) => {
                         eprintln!("[bestlinkd] failed to apply steering on {wifi_nm_dev}: {e}");
                     }
                 }
             }
+        }
+
+        if !dry_run
+            && decision.switched
+            && decision.target_link == Some(Link::Wifi)
+            && uplinks
+                .wifi
+                .as_ref()
+                .and_then(|w| w.route_metric)
+                .is_some_and(|m| m >= 20_000)
+        {
+            nm::trigger_nm_connectivity_check();
         }
 
         if decision.wwan_action != WwanAction::None {
@@ -558,6 +599,21 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     }
 
     eprintln!("[bestlinkd] shutting down");
+    if !dry_run {
+        let restore_dev = {
+            let guard = shared.0.lock().unwrap();
+            if guard.applied_wifi_v6_never_default == Some(true) {
+                guard.uplinks.wifi.as_ref().map(|w| w.nm_device.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(wifi_nm_dev) = restore_dev
+            && let Err(e) = nm::restore_wifi_ipv6_default(&wifi_nm_dev)
+        {
+            eprintln!("[bestlinkd] failed to restore ipv6.never-default on {wifi_nm_dev}: {e}");
+        }
+    }
     nm::disable_modem_signal_polling();
     let _ = shaper_thread.join();
     let _ = ipc_thread.join();
